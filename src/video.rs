@@ -79,19 +79,28 @@ pub enum Assembled {
 pub struct Assembler {
     frame_index: Option<u16>,
     last_complete: Option<u16>,
+    /// Source units first, then FEC units, as received (not padded).
     units: Vec<Option<Vec<u8>>>,
+    source: usize,
+    /// Full unit length that FEC works on: a source unit plus its padding.
+    unit_size: usize,
     done: bool,
+    /// Frames rebuilt from FEC units.
+    pub recovered: u64,
+}
+
+fn padding(unit: &[u8]) -> usize {
+    u16::from_be_bytes([unit[0], unit[1]]) as usize
 }
 
 impl Assembler {
     /// Takes one decrypted video unit. Returns a finished frame and/or a loss report.
-    // ponytail: no FEC recovery; a frame missing any source unit is dropped and
-    // reported. chiaki rebuilds it from the FEC units (Reed-Solomon, fec.c).
     pub fn push(&mut self, h: &AvHeader, data: Vec<u8>) -> Vec<Assembled> {
         let mut out = Vec::new();
         if self.frame_index.is_some_and(|cur| seq_lt(h.frame_index, cur)) {
             return out; // a straggler from an older frame
         }
+        let i = h.unit_index as usize;
         if self.frame_index != Some(h.frame_index) {
             if let Some(last) = self.last_complete {
                 let expected = last.wrapping_add(1);
@@ -99,26 +108,56 @@ impl Assembler {
                     out.push(Assembled::Lost { start: expected, end: h.frame_index.wrapping_sub(1) });
                 }
             }
-            let source = h.units_total.saturating_sub(h.units_fec) as usize;
             self.frame_index = Some(h.frame_index);
-            self.units = vec![None; source];
+            self.source = h.units_total.saturating_sub(h.units_fec) as usize;
+            self.units = vec![None; h.units_total as usize];
+            // Like chiaki, the first unit to arrive sets the size.
+            self.unit_size = if i < self.source && data.len() >= 2 { data.len() + padding(&data) } else { data.len() };
             self.done = false;
         }
-        let i = h.unit_index as usize;
-        if self.done || i >= self.units.len() || data.len() < 2 || self.units[i].is_some() {
-            return out; // FEC unit, duplicate, or malformed
+        let malformed = data.len() > self.unit_size || (i < self.source && data.len() < 2);
+        if self.done || i >= self.units.len() || malformed || self.units[i].is_some() {
+            return out;
         }
         self.units[i] = Some(data);
-        if self.units.iter().all(Option::is_some) {
-            let mut frame = Vec::new();
-            for unit in self.units.iter().flatten() {
-                frame.extend_from_slice(&unit[2..]);
-            }
-            self.done = true;
-            self.last_complete = self.frame_index;
-            out.push(Assembled::Frame(frame));
+
+        let received = self.units.iter().filter(|u| u.is_some()).count();
+        let complete = self.units[..self.source].iter().all(Option::is_some);
+        if !complete && (received < self.source || !self.recover()) {
+            return out;
         }
+        let mut frame = Vec::new();
+        for unit in self.units[..self.source].iter().flatten() {
+            frame.extend_from_slice(&unit[2..]);
+        }
+        self.done = true;
+        self.last_complete = self.frame_index;
+        out.push(Assembled::Frame(frame));
         out
+    }
+
+    /// Rebuilds the missing source units from the FEC units (chiaki's
+    /// chiaki_frame_processor_fec). Units are zero-padded to the full size first;
+    /// a rebuilt unit's own padding field then says how long it really is.
+    fn recover(&mut self) -> bool {
+        let size = self.unit_size;
+        let mut padded: Vec<Option<Vec<u8>>> = self
+            .units
+            .iter()
+            .map(|u| u.as_ref().map(|u| [u.as_slice(), &vec![0; size - u.len()]].concat()))
+            .collect();
+        if !crate::fec::recover(&mut padded, self.source) {
+            return false;
+        }
+        for (unit, rebuilt) in self.units[..self.source].iter_mut().zip(padded) {
+            if unit.is_none() {
+                let rebuilt = rebuilt.unwrap();
+                let len = size.checked_sub(padding(&rebuilt)).filter(|&l| l >= 2).unwrap_or(2);
+                *unit = Some(rebuilt[..len].to_vec());
+            }
+        }
+        self.recovered += 1;
+        true
     }
 }
 
@@ -164,7 +203,7 @@ mod tests {
         let mut a = Assembler::default();
         // Frame 1: two source units (arriving out of order) and one FEC unit.
         assert!(a.push(&header(1, 1, 3, 1), vec![0, 0, 3, 4]).is_empty());
-        assert_eq!(a.push(&header(1, 0, 3, 1), vec![0, 9, 1, 2]), [Assembled::Frame(vec![1, 2, 3, 4])]);
+        assert_eq!(a.push(&header(1, 0, 3, 1), vec![0, 0, 1, 2]), [Assembled::Frame(vec![1, 2, 3, 4])]);
         assert!(a.push(&header(1, 2, 3, 1), vec![0, 0, 7]).is_empty(), "FEC unit after completion is ignored");
         // Frame 2 never completes; frame 3 arrives.
         assert!(a.push(&header(2, 0, 2, 0), vec![0, 0, 5]).is_empty());
@@ -173,5 +212,22 @@ mod tests {
         // A late unit of frame 2 is dropped.
         assert!(a.push(&header(2, 1, 2, 0), vec![0, 0, 5]).is_empty());
         assert!(seq_lt(0xfffe, 1) && !seq_lt(1, 0xfffe));
+    }
+
+    #[test]
+    fn rebuilds_lost_units_from_fec() {
+        // Three source units of different lengths; each starts with its padding
+        // to the full unit size of 6.
+        let source = [vec![0, 0, 10, 11, 12, 13], vec![0, 2, 20, 21], vec![0, 1, 30, 31, 32]];
+        let padded: Vec<Vec<u8>> = source.iter().map(|u| [u.as_slice(), &vec![0; 6 - u.len()]].concat()).collect();
+        let parity = crate::fec::encode(&padded, 2);
+
+        let mut a = Assembler::default();
+        assert!(a.push(&header(5, 0, 5, 2), source[0].clone()).is_empty());
+        assert!(a.push(&header(5, 3, 5, 2), parity[0].clone()).is_empty());
+        // Units 1 and 2 are lost; the second FEC unit makes three of five.
+        let out = a.push(&header(5, 4, 5, 2), parity[1].clone());
+        assert_eq!(out, [Assembled::Frame(vec![10, 11, 12, 13, 20, 21, 30, 31, 32])]);
+        assert_eq!(a.recovered, 1);
     }
 }

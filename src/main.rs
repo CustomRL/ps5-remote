@@ -4,6 +4,7 @@ mod discovery;
 mod dualsense;
 mod ecdh;
 mod feedback;
+mod fec;
 mod gkcrypt;
 mod http;
 mod play;

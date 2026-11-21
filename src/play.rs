@@ -167,10 +167,11 @@ fn network_loop(
         if last_report.elapsed() >= Duration::from_secs(10) {
             let (audio_frames, concealed) = stream.audio.as_ref().map_or((0, 0), |a| (a.frames, a.concealed));
             println!(
-                "  {:>4.0}s  video: {} frames, {} lost, {} decoded, {} decode errors; \
+                "  {:>4.0}s  video: {} frames ({} rebuilt by FEC), {} lost, {} decoded, {} decode errors; \
                  audio: {} frames, {} concealed; {} MAC failures",
                 start.elapsed().as_secs_f32(),
                 stream.frames,
+                stream.frames_recovered(),
                 stream.frames_lost,
                 stats.decoded.load(Ordering::Relaxed),
                 stats.errors.load(Ordering::Relaxed),

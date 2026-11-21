@@ -305,6 +305,11 @@ impl Stream {
         Ok(())
     }
 
+    /// Video frames that FEC rebuilt instead of dropping.
+    pub fn frames_recovered(&self) -> u64 {
+        self.video.recovered
+    }
+
     pub fn heartbeat(&mut self) -> Result<(), Box<dyn Error>> {
         Ok(self.takion.send_data(true, 1, 1, &message(MSG_HEARTBEAT, None))?)
     }
