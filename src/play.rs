@@ -12,7 +12,9 @@ use crate::feedback::{self, ControllerState};
 use crate::rpcrypt::RpCrypt;
 use crate::session::{self, Ctrl};
 use crate::stream::{self, Stream};
-use minifb::{ScaleMode, Window, WindowOptions};
+use fast_image_resize::images::{Image, ImageRef};
+use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use minifb::{Window, WindowOptions};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use std::error::Error;
@@ -26,8 +28,8 @@ use std::time::{Duration, Instant};
 struct Picture {
     width: usize,
     height: usize,
-    /// 0x00RRGGBB per pixel, as minifb wants.
-    pixels: Vec<u32>,
+    /// 4 bytes per pixel: R, G, B, A.
+    rgba: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -219,7 +221,6 @@ fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stat
             Ok(d) => d,
             Err(e) => return eprintln!("could not start the H.264 decoder: {e}"),
         };
-        let mut rgba = Vec::new();
         for frame in frames {
             match decoder.decode(&frame) {
                 Ok(Some(yuv)) => {
@@ -227,11 +228,10 @@ fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stat
                     if stats.decoded.load(Ordering::Relaxed) == 0 {
                         println!("Video: {width}x{height}.");
                     }
-                    rgba.resize(width * height * 4, 0);
+                    let mut rgba = vec![0; width * height * 4];
                     yuv.write_rgba8(&mut rgba);
-                    let pixels = rgba.chunks_exact(4).map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
                     stats.decoded.fetch_add(1, Ordering::Relaxed);
-                    let _ = pictures.try_send(Picture { width, height, pixels });
+                    let _ = pictures.try_send(Picture { width, height, rgba });
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -242,15 +242,88 @@ fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stat
     });
 }
 
+/// The window always gets a buffer of exactly its own size, so minifb never
+/// scales (its GDI stretch drops pixels, which made text jagged). We scale here
+/// with a smoothing filter instead, and only when the window isn't the video size.
 fn show_window<T>(pictures: &Receiver<Picture>, stop: &AtomicBool, net: &thread::JoinHandle<T>) -> Result<(), Box<dyn Error>> {
-    let options = WindowOptions { resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..Default::default() };
-    let mut window = Window::new("PS5 Remote", 1280, 720, options)?;
+    // Without this, at display scaling above 100% Windows stretches the whole
+    // window bitmap and blurs it. Measured on the dev PC: 125% scaling.
+    // SAFETY: a plain Win32 call with a constant argument, made before any window exists.
+    unsafe {
+        use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let options = WindowOptions { resize: true, ..Default::default() };
+    let mut window = Window::new("PS5 Remote", 1920, 1080, options)?;
     window.set_target_fps(0); // pictures pace the window, not minifb's limiter
+    let mut resizer = Resizer::new();
+    let mut buffer = Vec::new();
     while window.is_open() && !stop.load(Ordering::Relaxed) && !net.is_finished() {
+        let (w, h) = window.get_size();
         match pictures.recv_timeout(Duration::from_millis(10)) {
-            Ok(p) => window.update_with_buffer(&p.pixels, p.width, p.height)?,
-            Err(_) => window.update(),
+            Ok(p) if w > 0 && h > 0 => {
+                compose(&mut resizer, &p, w, h, &mut buffer)?;
+                window.update_with_buffer(&buffer, w, h)?;
+            }
+            _ => window.update(),
         }
     }
     Ok(())
+}
+
+/// Size and offset of a `pw`x`ph` picture fitted into a `w`x`h` window,
+/// keeping its aspect ratio.
+fn fit(pw: usize, ph: usize, w: usize, h: usize) -> (usize, usize, usize, usize) {
+    let scale = (w as f64 / pw as f64).min(h as f64 / ph as f64);
+    let fw = ((pw as f64 * scale).round() as usize).clamp(1, w);
+    let fh = ((ph as f64 * scale).round() as usize).clamp(1, h);
+    (fw, fh, (w - fw) / 2, (h - fh) / 2)
+}
+
+/// Draws the picture into a `w`x`h` buffer of 0x00RRGGBB pixels (minifb's
+/// format), scaled to fit with black bars.
+fn compose(resizer: &mut Resizer, p: &Picture, w: usize, h: usize, out: &mut Vec<u32>) -> Result<(), Box<dyn Error>> {
+    let (fw, fh, x0, y0) = fit(p.width, p.height, w, h);
+    let scaled;
+    let rgba = if (fw, fh) == (p.width, p.height) {
+        &p.rgba
+    } else {
+        let src = ImageRef::new(p.width as u32, p.height as u32, &p.rgba, PixelType::U8x4)?;
+        let mut dst = Image::new(fw as u32, fh as u32, PixelType::U8x4);
+        let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+        resizer.resize(&src, &mut dst, &options)?;
+        scaled = dst.into_vec();
+        &scaled
+    };
+    out.clear();
+    out.resize(w * h, 0);
+    for (y, row) in rgba.chunks_exact(fw * 4).enumerate() {
+        let line = &mut out[(y0 + y) * w + x0..][..fw];
+        for (o, px) in line.iter_mut().zip(row.chunks_exact(4)) {
+            *o = u32::from_be_bytes([0, px[0], px[1], px[2]]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_the_picture_with_black_bars() {
+        assert_eq!(fit(1920, 1080, 1920, 1080), (1920, 1080, 0, 0));
+        assert_eq!(fit(1920, 1080, 1600, 900), (1600, 900, 0, 0));
+        assert_eq!(fit(1920, 1080, 1000, 1000), (1000, 563, 0, 218));
+        assert_eq!(fit(1920, 1080, 3000, 1080), (1920, 1080, 540, 0));
+    }
+
+    #[test]
+    fn composes_without_scaling_when_sizes_match() {
+        let p = Picture { width: 2, height: 1, rgba: vec![1, 2, 3, 255, 4, 5, 6, 255] };
+        let mut out = Vec::new();
+        compose(&mut Resizer::new(), &p, 2, 3, &mut out).unwrap();
+        // 2x1 picture centred in a 2x3 window: black, picture, black.
+        assert_eq!(out, [0, 0, 0x010203, 0x040506, 0, 0]);
+    }
 }
