@@ -1,4 +1,5 @@
 mod audio;
+mod color;
 mod credentials;
 mod discovery;
 mod dualsense;

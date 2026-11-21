@@ -6,6 +6,7 @@
 //! Closing the window or pressing Ctrl+C ends the session with DISCONNECT.
 
 use crate::audio::{self, Audio};
+use crate::color;
 use crate::credentials;
 use crate::dualsense;
 use crate::feedback::{self, ControllerState};
@@ -28,14 +29,16 @@ use std::time::{Duration, Instant};
 struct Picture {
     width: usize,
     height: usize,
-    /// 4 bytes per pixel: R, G, B, A.
-    rgba: Vec<u8>,
+    /// 0x00RRGGBB per pixel, as minifb wants.
+    pixels: Vec<u32>,
 }
 
 #[derive(Default)]
 struct DecodeStats {
     decoded: AtomicU64,
     errors: AtomicU64,
+    /// Set by the decoder after an error; the picture stays broken until a keyframe.
+    need_keyframe: AtomicBool,
 }
 
 pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
@@ -160,6 +163,9 @@ fn network_loop(
             stream.heartbeat()?;
             last_heartbeat = Instant::now();
         }
+        if stats.need_keyframe.swap(false, Ordering::Relaxed) {
+            stream.request_keyframe()?;
+        }
         // Short wait so controller input goes out within a couple of milliseconds.
         if let Some((msg_type, raw)) = stream.next_message(Duration::from_millis(2))? {
             if msg_type == stream::MSG_DISCONNECT {
@@ -169,9 +175,10 @@ fn network_loop(
         if last_report.elapsed() >= Duration::from_secs(10) {
             let (audio_frames, concealed) = stream.audio.as_ref().map_or((0, 0), |a| (a.frames, a.concealed));
             println!(
-                "  {:>4.0}s  video: {} frames ({} rebuilt by FEC), {} lost, {} decoded, {} decode errors; \
+                "  {:>4.0}s  video: {:.1} Mbit/s, {} frames ({} rebuilt by FEC), {} lost, {} decoded, {} decode errors; \
                  audio: {} frames, {} concealed; {} MAC failures",
                 start.elapsed().as_secs_f32(),
+                stream.video_bytes as f64 * 8.0 / start.elapsed().as_secs_f64() / 1e6,
                 stream.frames,
                 stream.frames_recovered(),
                 stream.frames_lost,
@@ -228,14 +235,17 @@ fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stat
                     if stats.decoded.load(Ordering::Relaxed) == 0 {
                         println!("Video: {width}x{height}.");
                     }
-                    let mut rgba = vec![0; width * height * 4];
-                    yuv.write_rgba8(&mut rgba);
+                    let (ys, us, vs) = yuv.strides();
+                    let planes = [(yuv.y(), ys), (yuv.u(), us), (yuv.v(), vs)];
+                    let pixels = color::yuv420_to_pixels(planes, (width, height));
                     stats.decoded.fetch_add(1, Ordering::Relaxed);
-                    let _ = pictures.try_send(Picture { width, height, rgba });
+                    let _ = pictures.try_send(Picture { width, height, pixels });
                 }
                 Ok(None) => {}
                 Err(_) => {
                     stats.errors.fetch_add(1, Ordering::Relaxed);
+                    // The network thread asks the PS5 for a fresh keyframe.
+                    stats.need_keyframe.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -280,28 +290,26 @@ fn fit(pw: usize, ph: usize, w: usize, h: usize) -> (usize, usize, usize, usize)
     (fw, fh, (w - fw) / 2, (h - fh) / 2)
 }
 
-/// Draws the picture into a `w`x`h` buffer of 0x00RRGGBB pixels (minifb's
-/// format), scaled to fit with black bars.
+/// Draws the picture into a `w`x`h` buffer, scaled to fit with black bars.
 fn compose(resizer: &mut Resizer, p: &Picture, w: usize, h: usize, out: &mut Vec<u32>) -> Result<(), Box<dyn Error>> {
     let (fw, fh, x0, y0) = fit(p.width, p.height, w, h);
-    let scaled;
-    let rgba = if (fw, fh) == (p.width, p.height) {
-        &p.rgba
+    let scaled: Vec<u32>;
+    let pixels = if (fw, fh) == (p.width, p.height) {
+        &p.pixels
     } else {
-        let src = ImageRef::new(p.width as u32, p.height as u32, &p.rgba, PixelType::U8x4)?;
+        // Resizing works per byte channel, so the byte order inside a pixel doesn't matter.
+        let bytes: Vec<u8> = p.pixels.iter().flat_map(|px| px.to_le_bytes()).collect();
+        let src = ImageRef::new(p.width as u32, p.height as u32, &bytes, PixelType::U8x4)?;
         let mut dst = Image::new(fw as u32, fh as u32, PixelType::U8x4);
         let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
         resizer.resize(&src, &mut dst, &options)?;
-        scaled = dst.into_vec();
+        scaled = dst.buffer().chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         &scaled
     };
     out.clear();
     out.resize(w * h, 0);
-    for (y, row) in rgba.chunks_exact(fw * 4).enumerate() {
-        let line = &mut out[(y0 + y) * w + x0..][..fw];
-        for (o, px) in line.iter_mut().zip(row.chunks_exact(4)) {
-            *o = u32::from_be_bytes([0, px[0], px[1], px[2]]);
-        }
+    for (y, row) in pixels.chunks_exact(fw).enumerate() {
+        out[(y0 + y) * w + x0..][..fw].copy_from_slice(row);
     }
     Ok(())
 }
@@ -320,7 +328,7 @@ mod tests {
 
     #[test]
     fn composes_without_scaling_when_sizes_match() {
-        let p = Picture { width: 2, height: 1, rgba: vec![1, 2, 3, 255, 4, 5, 6, 255] };
+        let p = Picture { width: 2, height: 1, pixels: vec![0x010203, 0x040506] };
         let mut out = Vec::new();
         compose(&mut Resizer::new(), &p, 2, 3, &mut out).unwrap();
         // 2x1 picture centred in a 2x3 window: black, picture, black.

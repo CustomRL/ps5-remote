@@ -40,8 +40,9 @@ const RTT_MS: u32 = 1;
 const CONGESTION_INTERVAL: Duration = Duration::from_millis(200);
 
 /// chiaki-ng lib/src/launchspec.c with the PS5 extras, for 1080p60 H.264 at
-/// chiaki's 1080p bitrate, 15 Mbit/s.
-const LAUNCH_SPEC: &str = r#"{"sessionId":"sessionId4321","streamResolutions":[{"resolution":{"width":1920,"height":1080},"maxFps":60,"score":10}],"network":{"bwKbpsSent":15000,"bwLoss":0.001000,"mtu":@MTU@,"rtt":@RTT@,"ports":[53,2053]},"slotId":1,"appSpecification":{"minFps":30,"minBandwidth":0,"extTitleId":"ps3","version":1,"timeLimit":1,"startTimeout":100,"afkTimeout":100,"afkTimeoutDisconnect":100},"konan":{"ps3AccessToken":"accessToken","ps3RefreshToken":"refreshToken"},"requestGameSpecification":{"model":"bravia_tv","platform":"android","audioChannels":"5.1","language":"sp","acceptButton":"X","connectedControllers":["xinput","ds3","ds4"],"yuvCoefficient":"bt601","videoEncoderProfile":"hw4.1","audioEncoderProfile":"audio1","adaptiveStreamMode": "resize"},"userProfile":{"onlineId":"psnId","npId":"npId","region":"US","languagesUsed":["en","jp"]},"videoCodec":"avc","dynamicRange":"SDR","handshakeKey":"@KEY@"}"#;
+/// 40 Mbit/s (chiaki-ng's slider allows 2-100). At chiaki's default of 15 the
+/// PS5 sent only ~3 Mbit/s on a still menu and it looked blocky; at 40 it sent ~6.
+const LAUNCH_SPEC: &str = r#"{"sessionId":"sessionId4321","streamResolutions":[{"resolution":{"width":1920,"height":1080},"maxFps":60,"score":10}],"network":{"bwKbpsSent":40000,"bwLoss":0.001000,"mtu":@MTU@,"rtt":@RTT@,"ports":[53,2053]},"slotId":1,"appSpecification":{"minFps":30,"minBandwidth":0,"extTitleId":"ps3","version":1,"timeLimit":1,"startTimeout":100,"afkTimeout":100,"afkTimeoutDisconnect":100},"konan":{"ps3AccessToken":"accessToken","ps3RefreshToken":"refreshToken"},"requestGameSpecification":{"model":"bravia_tv","platform":"android","audioChannels":"5.1","language":"sp","acceptButton":"X","connectedControllers":["xinput","ds3","ds4"],"yuvCoefficient":"bt601","videoEncoderProfile":"hw4.1","audioEncoderProfile":"audio1","adaptiveStreamMode": "resize"},"userProfile":{"onlineId":"psnId","npId":"npId","region":"US","languagesUsed":["en","jp"]},"videoCodec":"avc","dynamicRange":"SDR","handshakeKey":"@KEY@"}"#;
 
 pub struct Stream {
     takion: Takion,
@@ -63,6 +64,8 @@ pub struct Stream {
     pub audio: Option<Audio>,
     pub frames: u64,
     pub frames_lost: u64,
+    /// H.264 bytes received, to measure the bitrate the PS5 actually sends.
+    pub video_bytes: u64,
 }
 
 /// The video header of each ResolutionPayload in a STREAMINFO message.
@@ -114,6 +117,7 @@ impl Stream {
             audio: None,
             frames: 0,
             frames_lost: 0,
+            video_bytes: 0,
         };
         let mut handshake_key = [0u8; 16];
         getrandom::fill(&mut handshake_key)?;
@@ -276,6 +280,7 @@ impl Stream {
             match done {
                 Assembled::Frame(mut frame) => {
                     self.frames += 1;
+                    self.video_bytes += frame.len() as u64;
                     // The decoder needs the stream's SPS/PPS before its first frame.
                     if self.header_sent_for != Some(h.adaptive_stream_index) {
                         if let Some(header) = self.video_headers.get(h.adaptive_stream_index as usize) {
@@ -295,12 +300,18 @@ impl Stream {
                     field_varint(&mut range, 1, start as u64);
                     field_varint(&mut range, 2, end as u64);
                     self.takion.send_data(true, 1, 2, &message(MSG_CORRUPTFRAME, Some((6, &range))))?;
-                    if self.last_idr_request.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
-                        self.takion.send_data(true, 1, 2, &message(MSG_IDRREQUEST, None))?;
-                        self.last_idr_request = Some(Instant::now());
-                    }
+                    self.request_keyframe()?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Asks the PS5 for a fresh keyframe (IDR), at most once a second.
+    pub fn request_keyframe(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.last_idr_request.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            self.takion.send_data(true, 1, 2, &message(MSG_IDRREQUEST, None))?;
+            self.last_idr_request = Some(Instant::now());
         }
         Ok(())
     }
