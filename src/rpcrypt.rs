@@ -233,4 +233,54 @@ mod tests {
         assert_eq!(c.bright, [0x60, 0xf9, 0xf4, 0xc0, 0xfa, 0x9b, 0xd9, 0x0c, 0xbe, 0x59, 0x88, 0x6f, 0xd1, 0x18, 0x75, 0xc8]);
         assert_eq!(c.ambassador, [0x2a, 0xea, 0x11, 0xc4, 0x0c, 0x9a, 0xfa, 0xe2, 0x3b, 0x59, 0x63, 0xd1, 0x02, 0xba, 0x14, 0xe3]);
     }
+
+    // Every row of both auth tables, from compiling chiaki-ng's bright_ambassador()
+    // for CHIAKI_TARGET_PS5_1 with the nonces built below.
+    const ALL_ROWS: &str = "
+        f331392e4db6400e779b7a1835fd59fd a7487526511f809575fd2a23a162699f
+        ea9d19141505519282ed1abddeefd77b ca540ab525a10bd14df1631a267e27b5
+        b24291a22e2ec26f2d1a1c7add2348f5 60441c1c6f0b3c00688447af7f6a09be
+        d6708f655341c9567457927155e947e8 5107a4e3d99051e8fb08c03df0bbb059
+        5eb93af17c481c122559299e4b2bcb79 07c94112897cc52682b90b2b59cb8a49
+        cebeb24c1de2ddba5170f1eedc928296 54ee9086597d3fd783609c0891cd095f
+        7f274b6c09fcd84e8e75f390031573ad 5afbd450f93cfb495fd62d05efc694a4
+        bac87191d3a5528a02161f7a8fe08654 a18a857451438c31eeda02d93aafe8f8
+        86859901ce99a01dfec590ea6d3beb7b ffb895cd22c0b73f8b9f5dd272eb829b
+        068e0611ece7d4ab8bbf4eff5eb22479 13f8dfaf69381c4929c3cb4398f5dded
+        8d7654d56be1734e4f1e6444f76296d4 706615d9d8293b7e67c381585c507624
+        9da0c9fc1c5b304199d90974245f8143 004769967137d912305aafc6b4b0de54
+        25face0a80123e23de075352fa9c6e82 82083bfeedda502652f124b870ba177c
+        6337592477d71cc3eaa297d2efb3d8cd bbdc1090ed3967dd210925b5cee11548
+        59599503ad85f201a411435d0f0af541 e33e4c47ba054123340c61998933b857
+        77058ae7228701a72d67ce915f48be13 6f491cbbb52e8be478005644ca640725
+        0dc7dc74e9980c3d43e1c2835e7bae2e 1006b521237bf82741ac825495158367
+        ef04c2f35b7fa7027364585ea572c24d 1186e7e4ebbce1aeef1a99b89bdcae5e
+        69cbe6bee4a9cb0fa86b9a01ff0a87de 8e3df118e20ad73eefaf628db00328fc
+        ebc4a8031180bc1a13c8f9f4f47782d2 35f5eedb3385857904469cce3da56bfc
+        9bb0845e964e83ba20b3801d3735a081 1958bbf51b92e3ec70d8036246545d2c
+        de095ab35b95f873ebe50129c4e987e7 1d6ef8dc76f0595e47326a4e38dc9978
+        f652239c39ff9e440c9cbab87aa00469 1619487ec2d7f21af6e9b12fc5831646
+        ff863d3d3114d1af6a403931bbd58c9c 631f066f782ec6b17f2579d7ff8b0b9f
+        dbb7a3a6790f58dd82a86c2c152955d8 f486c7956a82cb0efdc4e27d7c875b18
+        eaa7a2f400846f89bc6eff04328a9e3b f8ebcabdf6d0626bf88863ca589183d0
+        ef061844baa97fd327e8cad7c9b1c85a 40b824a675bca43fe3caef8c8f2b012e
+        d1f35b830fa3120943db1b424de1bf57 73d30de03f0b1531054f91c8f2586c56
+        9c64aace1f0d028da35df47540fcc629 c5298bec10797fe71dcfaa25f7e21785
+        517001d3ea811d72deceb38972ee35ee d110f5c4b52bc10579f236f826c27dea
+        ab619303d134adbcc1368d32f5d48521 dfd1c30baa12d22fec18b0063640790a
+        880ec2882ff9156d67ff23d28c43b714 d7ffdacf2ea238a7860f9e84fba39241
+    ";
+
+    #[test]
+    fn auth_matches_chiaki_for_every_table_row() {
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let morning: [u8; 16] = std::array::from_fn(|i| (255 - i * 7) as u8);
+        for (r, line) in ALL_ROWS.trim().lines().enumerate() {
+            let mut nonce: [u8; 16] = std::array::from_fn(|i| (i * 17 + 3 + r) as u8);
+            nonce[0] = (r * 8 + 5) as u8;
+            nonce[7] = ((r * 13) % 32 * 8 + 2) as u8;
+            let c = RpCrypt::for_auth(&nonce, &morning);
+            assert_eq!(format!("{} {}", hex(&c.bright), hex(&c.ambassador)), line.trim(), "row {r}");
+        }
+    }
 }
