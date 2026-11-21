@@ -24,19 +24,37 @@ fn widen_rows(plane: &[u8], stride: usize, (cw, ch): (usize, usize), w: usize) -
 }
 
 /// `planes` are Y, U, V with their row strides; `(w, h)` is the picture size.
+/// Spreads the work over the CPU's cores: on one core 1080p took 6.5 ms, too
+/// much next to a ~10 ms decode within a 16.7 ms frame.
 pub fn yuv420_to_pixels(planes: [(&[u8], usize); 3], (w, h): (usize, usize)) -> Vec<u32> {
     let chroma = (w.div_ceil(2), h.div_ceil(2));
-    let u = widen_rows(planes[1].0, planes[1].1, chroma, w);
-    let v = widen_rows(planes[2].0, planes[2].1, chroma, w);
+    let (u, v) = std::thread::scope(|s| {
+        let u = s.spawn(|| widen_rows(planes[1].0, planes[1].1, chroma, w));
+        let v = widen_rows(planes[2].0, planes[2].1, chroma, w);
+        (u.join().expect("widen thread"), v)
+    });
     let mut out = vec![0u32; w * h];
-    for row in 0..h {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let rows_per_thread = h.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (i, chunk) in out.chunks_mut(rows_per_thread * w).enumerate() {
+            let (u, v) = (&u, &v);
+            s.spawn(move || convert_rows(planes, w, chroma.1, (u, v), i * rows_per_thread, chunk));
+        }
+    });
+    out
+}
+
+/// Converts the output rows starting at `first_row` into `out`.
+fn convert_rows(planes: [(&[u8], usize); 3], w: usize, ch: usize, (u, v): (&[u16], &[u16]), first_row: usize, out: &mut [u32]) {
+    for (k, px) in out.chunks_exact_mut(w).enumerate() {
+        let row = first_row + k;
         // Same 3:1 weighting vertically: even rows lean up, odd rows down.
         let near = row / 2;
-        let far = if row % 2 == 0 { near.saturating_sub(1) } else { (near + 1).min(chroma.1 - 1) };
+        let far = if row % 2 == 0 { near.saturating_sub(1) } else { (near + 1).min(ch - 1) };
         let (un, uf) = (&u[near * w..][..w], &u[far * w..][..w]);
         let (vn, vf) = (&v[near * w..][..w], &v[far * w..][..w]);
         let ys = &planes[0].0[row * planes[0].1..][..w];
-        let px = &mut out[row * w..][..w];
         for (i, o) in px.iter_mut().enumerate() {
             // Values are x16 now; round and remove the scale.
             let cu = ((3 * un[i] + uf[i] + 8) >> 4) as i32 - 128;
@@ -49,7 +67,6 @@ pub fn yuv420_to_pixels(planes: [(&[u8], usize); 3], (w, h): (usize, usize)) -> 
             *o = r << 16 | g << 8 | b;
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -79,7 +96,7 @@ mod tests {
         assert_eq!(pixels.len(), w * h);
         // Only meaningful in an optimized build (cargo test --release).
         if !cfg!(debug_assertions) {
-            assert!(took.as_millis() < 8, "1080p conversion took {took:?}");
+            assert!(took.as_millis() < 4, "1080p conversion took {took:?}");
         }
     }
 }
