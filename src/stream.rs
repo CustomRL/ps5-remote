@@ -5,6 +5,8 @@
 //! DISCONNECT, which is what lets the PS5 close the session at once.
 
 use crate::audio::{self, Audio};
+use crate::dualsense;
+use crate::haptics::Haptics;
 use crate::ecdh::Ecdh;
 use crate::feedback::{ControllerState, Feedback, Out};
 use crate::gkcrypt::GkCrypt;
@@ -64,10 +66,33 @@ pub struct Stream {
     pub audio_header: Option<audio::Header>,
     /// Plays audio packets when set.
     pub audio: Option<Audio>,
+    /// Plays haptics packets when set.
+    pub haptics: Option<Haptics>,
+    /// Rumble and trigger-effect commands for the controller go here.
+    pub pad_out: Option<Sender<dualsense::Output>>,
+    /// Haptics frames and controller commands received, for the stats line.
+    pub haptic_frames: u64,
+    pub controller_commands: u64,
     pub frames: u64,
     pub frames_lost: u64,
     /// H.264 bytes received, to measure the bitrate the PS5 actually sends.
     pub video_bytes: u64,
+}
+
+/// A controller command in a non-protobuf data message (chiaki-ng
+/// streamconnection.c): type 7 is rumble [?, left, right]; type 11 is trigger
+/// effects [?, left type, right type, ?, ?, left params x10, right params x10].
+fn controller_message(data_type: u8, p: &[u8]) -> Option<dualsense::Output> {
+    const RUMBLE: u8 = 7;
+    const TRIGGER_EFFECTS: u8 = 11;
+    match data_type {
+        RUMBLE if p.len() >= 3 => Some(dualsense::Output::Rumble { left: p[1], right: p[2] }),
+        TRIGGER_EFFECTS if p.len() >= 25 => Some(dualsense::Output::Triggers {
+            left: (p[1], p[5..15].try_into().unwrap()),
+            right: (p[2], p[15..25].try_into().unwrap()),
+        }),
+        _ => None,
+    }
 }
 
 /// (received, lost) for a congestion report. Like chiaki, reported loss is capped
@@ -126,6 +151,10 @@ impl Stream {
             video_out: None,
             audio_header: None,
             audio: None,
+            haptics: None,
+            pad_out: None,
+            haptic_frames: 0,
+            controller_commands: 0,
             frames: 0,
             frames_lost: 0,
             video_bytes: 0,
@@ -269,6 +298,12 @@ impl Stream {
                     let msg_type = pb::get_varint(&fields, 1).ok_or("PS5 message has no type")?;
                     return Ok(Some((msg_type, payload)));
                 }
+                Some(Packet::Data { data_type, payload }) => {
+                    if let (Some(out), Some(pad)) = (controller_message(data_type, &payload), &self.pad_out) {
+                        self.controller_commands += 1;
+                        let _ = pad.send(out);
+                    }
+                }
                 Some(Packet::Av(packet)) => {
                     self.av_packets += 1;
                     self.av_since_report = self.av_since_report.saturating_add(1);
@@ -286,6 +321,13 @@ impl Stream {
         let (Some(h), Some(crypt)) = (video::parse_av(packet), &self.takion.crypt_remote) else { return Ok(()) };
         let mut data = packet[h.data_offset..].to_vec();
         crypt.decrypt(h.key_pos as u64 + 16, &mut data);
+        if h.is_haptics {
+            self.haptic_frames += 1;
+            if let Some(haptics) = &mut self.haptics {
+                haptics.push(&h, &data);
+            }
+            return Ok(());
+        }
         if !h.is_video {
             if let Some(audio) = &mut self.audio {
                 audio.push(&h, &data);
@@ -358,6 +400,21 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_controller_messages() {
+        let mut t = vec![0u8; 25];
+        (t[1], t[2]) = (0x21, 0x26);
+        t[5..15].fill(1);
+        t[15..25].fill(2);
+        assert_eq!(
+            controller_message(11, &t),
+            Some(dualsense::Output::Triggers { left: (0x21, [1; 10]), right: (0x26, [2; 10]) })
+        );
+        assert_eq!(controller_message(7, &[0, 50, 60]), Some(dualsense::Output::Rumble { left: 50, right: 60 }));
+        assert_eq!(controller_message(11, &t[..10]), None);
+        assert_eq!(controller_message(9, &t), None); // pad info: not handled
+    }
 
     #[test]
     fn congestion_report_caps_loss_at_five_percent() {

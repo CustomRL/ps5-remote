@@ -6,6 +6,7 @@ mod ecdh;
 mod feedback;
 mod fec;
 mod gkcrypt;
+mod haptics;
 mod http;
 mod mfdecode;
 mod play;

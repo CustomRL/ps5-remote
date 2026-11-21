@@ -66,9 +66,60 @@ pub fn parse(report: &[u8]) -> Option<ControllerState> {
     })
 }
 
+/// What the PS5 asks the controller to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Output {
+    /// Adaptive trigger effects: (effect type, 10 parameters) for each trigger.
+    Triggers { left: (u8, [u8; 10]), right: (u8, [u8; 10]) },
+    /// Motor strengths, 0-255.
+    Rumble { left: u8, right: u8 },
+}
+
+/// Turns every effect off; sent when the session ends so a trigger isn't left stiff.
+pub const RESET: [Output; 2] = [
+    Output::Triggers { left: (0x05, [0; 10]), right: (0x05, [0; 10]) },
+    Output::Rumble { left: 0, right: 0 },
+];
+
+/// The USB output report (0x02) for a command. Byte offsets are SDL's
+/// DS5EffectsState plus one for the report ID; the flag bits are what chiaki-ng
+/// sets (Controller::SetTriggerEffects / SetDualSenseRumble).
+pub fn output_report(out: &Output) -> [u8; 48] {
+    let mut r = [0u8; 48];
+    r[0] = 0x02;
+    r[2] = 0x40;
+    match out {
+        Output::Triggers { left, right } => {
+            r[1] = 0x04 | 0x08; // left and right trigger effects
+            r[11] = right.0;
+            r[12..22].copy_from_slice(&right.1);
+            r[22] = left.0;
+            r[23..33].copy_from_slice(&left.1);
+        }
+        Output::Rumble { left, right } => {
+            r[1] = 0x02;
+            r[39] = 0x04; // rumble as current firmware expects it
+            r[3] = *right;
+            r[4] = *left;
+        }
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_output_reports() {
+        let triggers = Output::Triggers { left: (0x21, [1; 10]), right: (0x26, [2; 10]) };
+        let r = output_report(&triggers);
+        assert_eq!((r[0], r[1], r[2]), (0x02, 0x0c, 0x40));
+        assert_eq!((r[11], &r[12..22], r[22], &r[23..33]), (0x26, &[2u8; 10][..], 0x21, &[1u8; 10][..]));
+
+        let r = output_report(&Output::Rumble { left: 200, right: 100 });
+        assert_eq!((r[1], r[2], r[3], r[4], r[39]), (0x02, 0x40, 100, 200, 0x04));
+    }
 
     #[test]
     fn parses_a_usb_report() {

@@ -15,20 +15,21 @@ project must be AGPL-3.0 too if it is ever shared.
    much better (sharper, less lag).
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. Not started (needs the controller paired to the PC).
-11. Rumble and adaptive triggers. Started: chiaki-ng's message formats read.
+11. Haptics, rumble and adaptive triggers. **Code done; smoke-tested (device opens,
+    session clean); not yet felt in a game.** Haptics play on the DualSense's own
+    actuators over USB (its sound device, channels 3-4), else as rumble.
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
 - `http.rs`, `rpcrypt.rs`, `session.rs` (TCP 9295); `takion.rs` (UDP 9296); `stream.rs` the stream protocol.
 - `ecdh.rs`, `gkcrypt.rs`, `protobuf.rs`: stream crypto and wire format.
-- `dualsense.rs` USB HID input; `feedback.rs` input packets.
+- `dualsense.rs` USB HID input and output reports; `feedback.rs` input packets; `haptics.rs` haptics.
 - `video.rs` AV header, frame assembly, codec; `fec.rs` Reed-Solomon.
 - `mfdecode.rs` GPU decoding; `render.rs` GPU colour/scaling/present; `window.rs` the Win32 window.
 - `audio.rs` Opus to cpal; `play.rs` the session runner (window, network, DualSense, video threads).
 
 ## Verified (2026-11-21, real PS5 unless noted)
-- 29 unit tests (+1 ignored that needs the GPU decoders: `cargo test -- --ignored decoders_start`).
-  Vectors come from chiaki-ng's tests and from compiling chiaki-ng's C with gcc.
+- 33 unit tests (+1 ignored, needs the GPU: `cargo test -- --ignored decoders_start`); vectors from chiaki-ng.
 - H.265 1080p, all on the GPU: ~30 Mbit/s, 0.4 ms decode + 0.4 ms draw of CPU time
   per frame, every frame decoded and drawn, 0 lost, 0 errors, 0 skipped, 0 behind.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
@@ -37,22 +38,21 @@ project must be AGPL-3.0 too if it is ever shared.
 - Killing the process (not Ctrl+C/closing the window) skips DISCONNECT; the PS5 then refuses sessions for ~1 min.
 - The ctrl connection needs about 100 ms of pause after the session request.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
-- The stream socket waits with WSAPoll; per-call SO_RCVTIMEO died with os error 997.
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
 - `src/color.rs` (old CPU colour conversion) is unused and awaiting the developer's OK to delete.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
-- Not built: Bluetooth, touchpad touches, rumble, triggers, microphone, HDR.
+- Not built: Bluetooth, touchpad touches, lightbar/player LEDs, microphone, HDR.
 - Audio: first two channels of the default device only, 48 kHz or no sound.
 - k256 0.14's default features crash rustc 1.99.
 - chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"` on Windows.
 
 ## Next
-- Developer tests wake from rest mode.
-- Phase 11 (rumble, triggers over USB), then phase 10 (Bluetooth).
+- Developer tests wake from rest mode, and feels haptics/triggers in a game (Astro's Playroom).
+- Then phase 10 (Bluetooth).
 
 ## Commands
 ```
-cargo test                             # unit tests (--release for the colour speed test)
+cargo test                             # unit tests
 cargo run                              # search the LAN for a PS5
 cargo run -- pair <PIN> <ACCOUNT_ID>   # pair (Link Device screen open on the PS5)
 cargo run --release -- connect [SECS]  # play (wakes the PS5); close the window or Ctrl+C to end

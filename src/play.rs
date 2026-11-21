@@ -9,6 +9,7 @@ use crate::audio::{self, Audio};
 use crate::credentials;
 use crate::dualsense;
 use crate::feedback::{self, ControllerState};
+use crate::haptics::{self, Haptics};
 use crate::mfdecode::{self, MfDecoder};
 use crate::render::{self, Renderer};
 use crate::rpcrypt::RpCrypt;
@@ -111,7 +112,23 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
             None
         }
     };
-    let pad = controller_thread()?;
+    // Rumble and trigger effects go to the controller thread, which owns the device.
+    let (pad_out, pad_commands) = mpsc::channel();
+    // Haptics on the DualSense's own actuators (USB only); otherwise as rumble.
+    let _haptics_output = match haptics::open_actuators() {
+        Ok((output, queue)) => {
+            stream.haptics = Some(Haptics::actuators(queue));
+            println!("Haptics: on the DualSense's actuators.");
+            Some(output)
+        }
+        Err(e) => {
+            println!("Haptics: as rumble ({e}).");
+            stream.haptics = Some(Haptics::rumble(pad_out.clone()));
+            None
+        }
+    };
+    stream.pad_out = Some(pad_out);
+    let pad = controller_thread(pad_commands)?;
     println!("Step 4: DualSense found. Close the window or press Ctrl+C to end the session.");
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -188,7 +205,7 @@ fn network_loop(
             let attempts = (stats.decoded.load(Ordering::Relaxed) + stats.errors.load(Ordering::Relaxed)).max(1);
             println!(
                 "  {:>4.0}s  video: {:.1} Mbit/s, {} frames ({} rebuilt by FEC), {} lost, {} decoded, {} decode errors; \
-                 audio: {} frames, {} concealed; {} MAC failures\n         \
+                 audio: {} frames, {} concealed; haptics: {} packets, {} trigger/rumble commands; {} MAC failures\n         \
                  network: {} packets missing on arrival, longest away from socket {:.1} ms; \
                  GPU: {:.1} ms decode + {:.1} ms draw per frame, {} frames behind, {} skipped to catch up",
                 start.elapsed().as_secs_f32(),
@@ -200,6 +217,8 @@ fn network_loop(
                 stats.errors.load(Ordering::Relaxed),
                 audio_frames,
                 concealed,
+                stream.haptic_frames,
+                stream.controller_commands,
                 stream.bad_macs,
                 missing,
                 away.as_secs_f64() * 1000.0,
@@ -216,24 +235,41 @@ fn network_loop(
     result
 }
 
-/// Reads the DualSense on its own thread and passes on each changed state.
-fn controller_thread() -> Result<Receiver<ControllerState>, Box<dyn Error>> {
+/// Reads the DualSense on its own thread and passes on each changed state; also
+/// writes the PS5's rumble and trigger commands to it. Ends with the session
+/// (when `commands` closes), switching every effect off.
+fn controller_thread(commands: Receiver<dualsense::Output>) -> Result<Receiver<ControllerState>, Box<dyn Error>> {
     let device = dualsense::open()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut buf = [0u8; 64];
         let mut last = None;
         loop {
-            let n = match device.read_timeout(&mut buf, 1000) {
+            // Commands go out between reads; the DualSense reports every few
+            // milliseconds, so none waits longer than that.
+            loop {
+                match commands.try_recv() {
+                    Ok(out) => {
+                        let _ = device.write(&dualsense::output_report(&out));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        for out in &dualsense::RESET {
+                            let _ = device.write(&dualsense::output_report(out));
+                        }
+                        return;
+                    }
+                }
+            }
+            let n = match device.read_timeout(&mut buf, 10) {
                 Ok(n) => n,
                 Err(e) => return eprintln!("DualSense read failed: {e}"),
             };
             let Some(state) = dualsense::parse(&buf[..n]) else { continue };
             if last != Some(state) {
                 last = Some(state);
-                if tx.send(state).is_err() {
-                    return;
-                }
+                // The network side has gone; keep running until `commands` closes.
+                let _ = tx.send(state);
             }
         }
     });
