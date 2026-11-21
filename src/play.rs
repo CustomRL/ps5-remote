@@ -39,6 +39,13 @@ struct DecodeStats {
     errors: AtomicU64,
     /// Set by the decoder after an error; the picture stays broken until a keyframe.
     need_keyframe: AtomicBool,
+    /// Total time spent decoding and converting colour, in microseconds.
+    decode_us: AtomicU64,
+    convert_us: AtomicU64,
+    /// Frames skipped to catch up after falling behind.
+    skipped: AtomicU64,
+    /// Pictures converted for the window (some decoded frames may be passed over).
+    converted: AtomicU64,
 }
 
 pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
@@ -174,9 +181,13 @@ fn network_loop(
         }
         if last_report.elapsed() >= Duration::from_secs(10) {
             let (audio_frames, concealed) = stream.audio.as_ref().map_or((0, 0), |a| (a.frames, a.concealed));
+            let (missing, away) = stream.net_stats();
+            let attempts = (stats.decoded.load(Ordering::Relaxed) + stats.errors.load(Ordering::Relaxed)).max(1);
             println!(
                 "  {:>4.0}s  video: {:.1} Mbit/s, {} frames ({} rebuilt by FEC), {} lost, {} decoded, {} decode errors; \
-                 audio: {} frames, {} concealed; {} MAC failures",
+                 audio: {} frames, {} concealed; {} MAC failures\n         \
+                 network: {} packets missing on arrival, longest away from socket {:.1} ms; \
+                 decoder: {:.1} ms decode + {:.1} ms colour per frame, {} frames behind, {} skipped to catch up",
                 start.elapsed().as_secs_f32(),
                 stream.video_bytes as f64 * 8.0 / start.elapsed().as_secs_f64() / 1e6,
                 stream.frames,
@@ -186,7 +197,13 @@ fn network_loop(
                 stats.errors.load(Ordering::Relaxed),
                 audio_frames,
                 concealed,
-                stream.bad_macs
+                stream.bad_macs,
+                missing,
+                away.as_secs_f64() * 1000.0,
+                stats.decode_us.load(Ordering::Relaxed) as f64 / attempts as f64 / 1000.0,
+                stats.convert_us.load(Ordering::Relaxed) as f64 / stats.converted.load(Ordering::Relaxed).max(1) as f64 / 1000.0,
+                stream.frames.saturating_sub(attempts + stats.skipped.load(Ordering::Relaxed)),
+                stats.skipped.load(Ordering::Relaxed),
             );
             last_report = Instant::now();
         }
@@ -220,36 +237,108 @@ fn controller_thread() -> Result<Receiver<ControllerState>, Box<dyn Error>> {
     Ok(rx)
 }
 
-/// Decodes H.264 frames into pictures. If the window falls behind, pictures
-/// are dropped (never frames: the decoder needs every one).
+/// Most frames the decoder may trail the stream by (100 ms at 60 fps) before it
+/// jumps ahead. Without a cap, a slow stretch left the picture ~2 s behind.
+const MAX_FRAMES_BEHIND: usize = 6;
+
+/// True if the H.264 frame contains an IDR (keyframe) NAL unit, type 5. The
+/// start code 00 00 01 can't occur inside a NAL unit (emulation prevention).
+fn is_keyframe(frame: &[u8]) -> bool {
+    frame.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 5)
+}
+
+/// Decodes H.264 frames into pictures. If the window falls behind, pictures are
+/// dropped. Frames can't simply be dropped (each builds on the last), so when the
+/// decoder lags too far it skips to the newest keyframe, or asks the PS5 for one.
 fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stats: Arc<DecodeStats>) {
+    let colour = colour_thread(pictures, stats.clone());
     thread::spawn(move || {
         let mut decoder = match Decoder::new() {
             Ok(d) => d,
             Err(e) => return eprintln!("could not start the H.264 decoder: {e}"),
         };
-        for frame in frames {
-            match decoder.decode(&frame) {
-                Ok(Some(yuv)) => {
-                    let (width, height) = yuv.dimensions();
-                    if stats.decoded.load(Ordering::Relaxed) == 0 {
-                        println!("Video: {width}x{height}.");
+        let mut waiting_for_keyframe = false;
+        // The first frame carries the SPS/PPS header, so it is never skipped.
+        let mut fed_any = false;
+        while let Ok(first) = frames.recv() {
+            let mut queue: Vec<Vec<u8>> = std::iter::once(first).chain(frames.try_iter()).collect();
+            if fed_any && queue.len() > MAX_FRAMES_BEHIND {
+                let newest_key = queue.iter().rposition(|f| is_keyframe(f));
+                let skip = newest_key.unwrap_or(queue.len());
+                queue.drain(..skip);
+                stats.skipped.fetch_add(skip as u64, Ordering::Relaxed);
+                waiting_for_keyframe = newest_key.is_none();
+            }
+            for frame in queue {
+                if waiting_for_keyframe {
+                    if !is_keyframe(&frame) {
+                        stats.skipped.fetch_add(1, Ordering::Relaxed);
+                        stats.need_keyframe.store(true, Ordering::Relaxed);
+                        continue;
                     }
-                    let (ys, us, vs) = yuv.strides();
-                    let planes = [(yuv.y(), ys), (yuv.u(), us), (yuv.v(), vs)];
-                    let pixels = color::yuv420_to_pixels(planes, (width, height));
-                    stats.decoded.fetch_add(1, Ordering::Relaxed);
-                    let _ = pictures.try_send(Picture { width, height, pixels });
+                    waiting_for_keyframe = false;
                 }
-                Ok(None) => {}
-                Err(_) => {
-                    stats.errors.fetch_add(1, Ordering::Relaxed);
-                    // The network thread asks the PS5 for a fresh keyframe.
-                    stats.need_keyframe.store(true, Ordering::Relaxed);
-                }
+                fed_any = true;
+                decode_one(&mut decoder, &frame, &colour, &stats);
             }
         }
     });
+}
+
+/// A decoded frame's planes, copied out of the decoder.
+struct Yuv {
+    width: usize,
+    height: usize,
+    planes: [(Vec<u8>, usize); 3],
+}
+
+/// Converts decoded frames to pictures on its own thread, so decoding (the
+/// slow part, 10-14 ms per 1080p frame) has the whole frame time to itself.
+/// When it falls behind, frames are dropped before conversion: harmless,
+/// unlike dropping them before decoding.
+fn colour_thread(pictures: SyncSender<Picture>, stats: Arc<DecodeStats>) -> SyncSender<Yuv> {
+    let (tx, rx) = mpsc::sync_channel::<Yuv>(1);
+    thread::spawn(move || {
+        for f in rx {
+            let started = Instant::now();
+            let planes = [(&f.planes[0].0[..], f.planes[0].1), (&f.planes[1].0[..], f.planes[1].1), (&f.planes[2].0[..], f.planes[2].1)];
+            let pixels = color::yuv420_to_pixels(planes, (f.width, f.height));
+            stats.convert_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            stats.converted.fetch_add(1, Ordering::Relaxed);
+            let _ = pictures.try_send(Picture { width: f.width, height: f.height, pixels });
+        }
+    });
+    tx
+}
+
+fn decode_one(decoder: &mut Decoder, frame: &[u8], colour: &SyncSender<Yuv>, stats: &DecodeStats) {
+    let started = Instant::now();
+    let decoded = decoder.decode(frame);
+    match decoded {
+        Ok(Some(yuv)) => {
+            let (width, height) = yuv.dimensions();
+            if stats.decoded.load(Ordering::Relaxed) == 0 {
+                println!("Video: {width}x{height}.");
+            }
+            let (ys, us, vs) = yuv.strides();
+            let ch = height.div_ceil(2);
+            let planes = [
+                (yuv.y()[..ys * height].to_vec(), ys),
+                (yuv.u()[..us * ch].to_vec(), us),
+                (yuv.v()[..vs * ch].to_vec(), vs),
+            ];
+            stats.decode_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            stats.decoded.fetch_add(1, Ordering::Relaxed);
+            let _ = colour.try_send(Yuv { width, height, planes });
+        }
+        Ok(None) => {}
+        Err(_) => {
+            stats.decode_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            stats.errors.fetch_add(1, Ordering::Relaxed);
+            // The network thread asks the PS5 for a fresh keyframe.
+            stats.need_keyframe.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The window always gets a buffer of exactly its own size, so minifb never
@@ -324,6 +413,14 @@ mod tests {
         assert_eq!(fit(1920, 1080, 1600, 900), (1600, 900, 0, 0));
         assert_eq!(fit(1920, 1080, 1000, 1000), (1000, 563, 0, 218));
         assert_eq!(fit(1920, 1080, 3000, 1080), (1920, 1080, 540, 0));
+    }
+
+    #[test]
+    fn finds_keyframes_by_nal_type() {
+        let sps_pps_idr = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9];
+        let p_frame = [0, 0, 0, 1, 0x41, 9, 9, 9];
+        assert!(is_keyframe(&sps_pps_idr));
+        assert!(!is_keyframe(&p_frame));
     }
 
     #[test]
