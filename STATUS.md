@@ -10,7 +10,7 @@ project must be AGPL-3.0 too if it is ever shared.
 3. Session: session request, ctrl, Takion stream (ECDH, GKCrypt, DISCONNECT). **Done, verified.**
 4. Controller: DualSense input to the PS5. **Done, verified on the TV** (buttons, D-pad).
 5. Video: 720p60 H.264 in a window. **Done, verified.**
-6. Audio. Next.
+6. Audio: Opus to the default output device. **Done, verified.**
 
 ## Files
 - `discovery.rs` LAN search; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -18,16 +18,17 @@ project must be AGPL-3.0 too if it is ever shared.
 - `session.rs` session request and ctrl (TCP 9295); `takion.rs` UDP 9296; `stream.rs` the stream protocol.
 - `ecdh.rs`, `gkcrypt.rs`, `protobuf.rs`: stream crypto and wire format.
 - `dualsense.rs` USB HID input; `feedback.rs` input packets; `video.rs` AV header and frame assembly.
-- `play.rs`: the session runner (window, network, DualSense and decoder threads).
+- `audio.rs`: Opus units to cpal playback. `play.rs`: the session runner (window, network, DualSense, decoder threads).
 
 ## Verified
-- 19 unit tests pass. Vectors come from chiaki-ng's tests and from compiling
+- 21 unit tests pass. Vectors come from chiaki-ng's tests and from compiling
   chiaki-ng's C with gcc (session-key tables, input packet formatters).
 - On 2026-11-21, against the real PS5:
   - `connect` held sessions with 0 MAC failures; back-to-back runs 5 s apart worked.
   - With Steam running, the DualSense opened over USB and the PS5 reacted to presses.
   - Video: 40 s at about 60 fps, 0 frames lost, all decoded, 0 decode errors.
     The developer saw the picture in the window, and input still worked alongside it.
+  - Audio: 48 kHz stereo, about 100 frames/s, 0 concealed. The developer heard it.
 
 ## Untested
 - Discovery reply in rest mode (620); waking from rest mode is not built.
@@ -41,13 +42,17 @@ project must be AGPL-3.0 too if it is ever shared.
 - `ponytail:` shortcuts: no FEC (a frame missing a unit is dropped and a
   keyframe requested), data chunks acked unordered, congestion reports claim
   no loss, 32-bit key positions (about 4 GB per session), motion data idle.
-- Not built: DualSense over Bluetooth, touchpad touches, rumble, adaptive triggers.
+- Not built: DualSense over Bluetooth, touchpad touches, rumble, adaptive triggers,
+  microphone, waking from rest mode, resolutions other than 720p.
+- Audio goes only to the first two channels of the default device. If the device
+  won't take 48 kHz, the session runs without sound (it prints why).
 - k256 0.14's default features crash rustc 1.99 (STATUS_HEAP_CORRUPTION).
 - Linking prints LNK4255 from openh264-sys2; it's a harmless dependency warning.
 - chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"` on Windows.
 
 ## Next
-- Phase 6 (audio): Opus, reference chiaki-ng `audioreceiver.c` and `opusdecoder.c`.
+- All six phases are done. Candidates: wake from rest mode, FEC for video,
+  1080p, rumble and adaptive triggers, Bluetooth DualSense.
 
 ## Commands
 ```
