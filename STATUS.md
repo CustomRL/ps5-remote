@@ -38,7 +38,6 @@ project must be AGPL-3.0 too if it is ever shared.
 - The ctrl connection needs about 100 ms of pause after the session request.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
 - The stream socket waits with WSAPoll; per-call SO_RCVTIMEO died with os error 997.
-- The HEVC decoder needs a frame size on its input type (1920x1080 is set).
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
 - `src/color.rs` (old CPU colour conversion) is unused and awaiting the developer's OK to delete.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
