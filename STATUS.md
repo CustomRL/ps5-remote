@@ -6,7 +6,7 @@ project must be AGPL-3.0 too if it is ever shared.
 
 ## Phases
 1. Discovery: find the PS5 on the LAN. **Done, verified on the real PS5.**
-2. Pairing: link with the PIN from the PS5 and save the keys. **Code done; not yet run against the PS5.**
+2. Pairing: link with the PIN from the PS5 and save the keys. **Done, verified on the real PS5.**
 3. Session: wake from rest mode, start a session, encrypted UDP stream handshake.
 4. Controller: send DualSense input to the PS5 and check it on the TV.
 5. Video: decode the stream and show it in a window.
@@ -20,21 +20,21 @@ project must be AGPL-3.0 too if it is ever shared.
 - `src/main.rs`: CLI. On success, `pair` writes credentials to `%APPDATA%\ps5-remote\ps5.txt`. They are never printed or committed.
 
 ## Verified
-- 4 unit tests pass, including chiaki-ng's PS5 vectors for the IV and the pairing key.
+- 5 unit tests pass, including chiaki-ng's PS5 vectors for the IV and the pairing key.
 - On 2026-11-21, discovery found the PS5 (wired, same network) and reported it as Ready.
-- `pair` rejects a bad PIN, and unknown arguments print the usage text.
+- On 2026-11-21, `pair` linked with the PS5 and saved all 5 fields. This also
+  confirms the obfuscation step ("aeropause"), which has no test vector.
+- `pair` accepts the PIN as `1234 5678` or `12345678` and rejects bad PINs.
 
 ## Untested
-- Live pairing. The obfuscation step ("aeropause") has no test vector, so a
-  real pairing is the first check of it.
 - A discovery reply from a PS5 in rest mode (620). Only the parser test covers it.
 
 ## Known issues
-- None.
+- chiaki-ng's `psn-account-id.py` crashes on Windows when its output is
+  captured. Run it in a normal PowerShell window with `$env:PYTHONUTF8 = "1"`.
 
 ## Next
-- Get the PSN account ID with chiaki-ng's `scripts/psn-account-id.py`, then pair.
-- Then phase 3 (session). The reference is chiaki-ng `lib/src/session.c`, `ctrl.c` and `takion.c`.
+- Phase 3 (session). The reference is chiaki-ng `lib/src/session.c`, `ctrl.c` and `takion.c`.
 
 ## Commands
 ```
