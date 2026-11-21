@@ -46,6 +46,20 @@ pub struct Takion {
     pub crypt_remote: Option<GkCrypt>,
 }
 
+/// Room for keyframe bursts. At 40 Mbit/s, Windows' 64 KB default (chiaki sets
+/// 100 KB) overflowed and whole frames were lost.
+const RECEIVE_BUFFER: i32 = 4 << 20;
+
+fn set_receive_buffer(sock: &UdpSocket, bytes: i32) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SOL_SOCKET, setsockopt};
+    // SAFETY: a valid socket handle and a pointer to a live i32 of the stated size.
+    let r = unsafe {
+        setsockopt(sock.as_raw_socket() as usize, SOL_SOCKET, SO_RCVBUF, (&bytes as *const i32).cast(), 4)
+    };
+    if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
 /// (MAC offset, key position offset) for packet types that carry them.
 fn mac_offsets(packet_type: u8) -> Option<(usize, usize)> {
     match packet_type {
@@ -84,6 +98,7 @@ impl Takion {
     pub fn connect(ps5: IpAddr) -> Result<Self, Box<dyn Error>> {
         let sock = UdpSocket::bind(if ps5.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
         sock.connect((ps5, PORT))?;
+        set_receive_buffer(&sock, RECEIVE_BUFFER)?;
         let tag_local = getrandom::u32()?;
         let mut t = Takion {
             sock,
