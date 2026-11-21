@@ -1,0 +1,227 @@
+//! A play session: session request, ctrl connection and stream, then four threads.
+//! - main: the window, showing decoded pictures;
+//! - network: the stream (heartbeats, controller input, video assembly);
+//! - DualSense reader;
+//! - H.264 decoder.
+//! Closing the window or pressing Ctrl+C ends the session with DISCONNECT.
+
+use crate::credentials;
+use crate::dualsense;
+use crate::feedback::{self, ControllerState};
+use crate::rpcrypt::RpCrypt;
+use crate::session::{self, Ctrl};
+use crate::stream::{self, Stream};
+use minifb::{ScaleMode, Window, WindowOptions};
+use openh264::decoder::Decoder;
+use openh264::formats::YUVSource;
+use std::error::Error;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+struct Picture {
+    width: usize,
+    height: usize,
+    /// 0x00RRGGBB per pixel, as minifb wants.
+    pixels: Vec<u32>,
+}
+
+#[derive(Default)]
+struct DecodeStats {
+    decoded: AtomicU64,
+    errors: AtomicU64,
+}
+
+pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
+    let creds = credentials::load()?;
+    let nonce = session::request_session(ps5, &creds)?;
+    println!("Step 1 OK: the PS5 accepted the session request.");
+    // chiaki pauses here too ("PS4 doesn't always react right away"). Connecting
+    // at once got the ctrl connection reset in 3 of 3 runs; with this, 3 of 3 worked.
+    thread::sleep(Duration::from_millis(100));
+
+    let mut ctrl = Ctrl::open(ps5, &creds, &nonce)?;
+    let server = match ctrl.server_type {
+        Some(2) => "PS5".to_string(),
+        Some(t) => format!("unexpected type {t}, so decryption is probably wrong"),
+        None => "not reported".to_string(),
+    };
+    println!("Step 2 OK: control connection open. Server type: {server}.");
+
+    // The stream needs the session ID, which the PS5 sends on ctrl first.
+    let start = Instant::now();
+    let session_id = loop {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("PS5 sent no session ID within 10 s".into());
+        }
+        if let Some((msg_type, payload)) = ctrl.recv()? {
+            if let Some(id) = ctrl.handle(msg_type, &payload)? {
+                break id;
+            }
+        }
+    };
+    // From here ctrl only needs heartbeat replies, so it gets its own thread.
+    thread::spawn(move || loop {
+        let result = ctrl.recv().and_then(|m| m.map_or(Ok(None), |(t, p)| ctrl.handle(t, &p)));
+        if let Err(e) = result {
+            eprintln!("control connection: {e}");
+            return;
+        }
+    });
+
+    let mut stream = Stream::start(ps5, &RpCrypt::for_auth(&nonce, &creds.morning), &session_id)?;
+    println!("Step 3 OK: stream connected (Takion handshake, key exchange, stream info).");
+    let pad = controller_thread()?;
+    println!("Step 4: DualSense found. Close the window or press Ctrl+C to end the session.");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
+
+    let (frames_tx, frames_rx) = mpsc::channel();
+    stream.video_out = Some(frames_tx);
+    let (pictures_tx, pictures_rx) = mpsc::sync_channel(2);
+    let stats = Arc::new(DecodeStats::default());
+    decoder_thread(frames_rx, pictures_tx, stats.clone());
+
+    let net = {
+        let stop = stop.clone();
+        thread::spawn(move || network_loop(stream, pad, &stop, max_secs, &stats).map_err(|e| e.to_string()))
+    };
+    let shown = show_window(&pictures_rx, &stop, &net);
+    stop.store(true, Ordering::Relaxed);
+    let net_result = net.join().map_err(|_| "the network thread panicked")?;
+    shown?;
+    Ok(net_result?)
+}
+
+/// Stream upkeep and controller input, until `stop` or the time limit.
+fn network_loop(
+    mut stream: Stream,
+    pad: Receiver<ControllerState>,
+    stop: &AtomicBool,
+    max_secs: u64,
+    stats: &DecodeStats,
+) -> Result<(), Box<dyn Error>> {
+    let start = Instant::now();
+    let (mut last_heartbeat, mut last_report) = (Instant::now(), Instant::now());
+    let mut buttons = 0;
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        // Time limit, also so a forgotten session doesn't run forever.
+        if start.elapsed() > Duration::from_secs(max_secs) {
+            println!("Reached the {max_secs} s limit.");
+            break Ok(());
+        }
+        match pad.try_recv() {
+            Ok(state) => {
+                let pressed = state.buttons & !buttons;
+                buttons = state.buttons;
+                for (bit, name) in feedback::NAMES.iter().enumerate() {
+                    if pressed >> bit & 1 == 1 {
+                        println!("  pressed {name}");
+                    }
+                }
+                stream.set_controller(state)?;
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break Err("lost the DualSense".into()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(1) {
+            stream.heartbeat()?;
+            last_heartbeat = Instant::now();
+        }
+        // Short wait so controller input goes out within a couple of milliseconds.
+        if let Some((msg_type, raw)) = stream.next_message(Duration::from_millis(2))? {
+            if msg_type == stream::MSG_DISCONNECT {
+                break Err(format!("PS5 ended the stream: {}", stream::disconnect_reason(&raw)).into());
+            }
+        }
+        if last_report.elapsed() >= Duration::from_secs(10) {
+            println!(
+                "  {:>4.0}s  video: {} frames, {} lost, {} decoded, {} decode errors; {} MAC failures",
+                start.elapsed().as_secs_f32(),
+                stream.frames,
+                stream.frames_lost,
+                stats.decoded.load(Ordering::Relaxed),
+                stats.errors.load(Ordering::Relaxed),
+                stream.bad_macs
+            );
+            last_report = Instant::now();
+        }
+    };
+    stream.disconnect()?;
+    println!("Sent DISCONNECT after {:.0} s.", start.elapsed().as_secs_f32());
+    result
+}
+
+/// Reads the DualSense on its own thread and passes on each changed state.
+fn controller_thread() -> Result<Receiver<ControllerState>, Box<dyn Error>> {
+    let device = dualsense::open()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        let mut last = None;
+        loop {
+            let n = match device.read_timeout(&mut buf, 1000) {
+                Ok(n) => n,
+                Err(e) => return eprintln!("DualSense read failed: {e}"),
+            };
+            let Some(state) = dualsense::parse(&buf[..n]) else { continue };
+            if last != Some(state) {
+                last = Some(state);
+                if tx.send(state).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Ok(rx)
+}
+
+/// Decodes H.264 frames into pictures. If the window falls behind, pictures
+/// are dropped (never frames: the decoder needs every one).
+fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stats: Arc<DecodeStats>) {
+    thread::spawn(move || {
+        let mut decoder = match Decoder::new() {
+            Ok(d) => d,
+            Err(e) => return eprintln!("could not start the H.264 decoder: {e}"),
+        };
+        let mut rgba = Vec::new();
+        for frame in frames {
+            match decoder.decode(&frame) {
+                Ok(Some(yuv)) => {
+                    let (width, height) = yuv.dimensions();
+                    rgba.resize(width * height * 4, 0);
+                    yuv.write_rgba8(&mut rgba);
+                    let pixels = rgba.chunks_exact(4).map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
+                    stats.decoded.fetch_add(1, Ordering::Relaxed);
+                    let _ = pictures.try_send(Picture { width, height, pixels });
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    stats.errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    });
+}
+
+fn show_window<T>(pictures: &Receiver<Picture>, stop: &AtomicBool, net: &thread::JoinHandle<T>) -> Result<(), Box<dyn Error>> {
+    let options = WindowOptions { resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..Default::default() };
+    let mut window = Window::new("PS5 Remote", 1280, 720, options)?;
+    window.set_target_fps(0); // pictures pace the window, not minifb's limiter
+    while window.is_open() && !stop.load(Ordering::Relaxed) && !net.is_finished() {
+        match pictures.recv_timeout(Duration::from_millis(10)) {
+            Ok(p) => window.update_with_buffer(&p.pixels, p.width, p.height)?,
+            Err(_) => window.update(),
+        }
+    }
+    Ok(())
+}

@@ -13,4 +13,14 @@ getrandom = "0.4.3"
 hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
 hmac = "0.13.0"
 k256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdh"] }
+minifb = "0.29.0"
+openh264 = "0.9.10"
 sha2 = "0.11.1"
+
+# Video decoding, decryption and pixel conversion run 60 times a second; an
+# unoptimized build can't keep up. Dependencies get full optimization, our code some.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

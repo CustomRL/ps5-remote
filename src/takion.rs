@@ -29,8 +29,8 @@ const HEADER: usize = 16;
 pub enum Packet {
     /// A data chunk (already acked). `data_type` 0 is protobuf.
     Data { data_type: u8, payload: Vec<u8> },
-    /// Video or audio, still encrypted.
-    Av,
+    /// A whole video or audio packet; its unit data is still encrypted.
+    Av(Vec<u8>),
     /// A packet whose MAC didn't verify; dropped.
     BadMac,
     Other,
@@ -270,7 +270,7 @@ impl Takion {
             }
         }
         match packet_type {
-            TYPE_VIDEO | TYPE_AUDIO => Ok(Some(Packet::Av)),
+            TYPE_VIDEO | TYPE_AUDIO => Ok(Some(Packet::Av(packet.to_vec()))),
             TYPE_CONTROL => {
                 let Some((CHUNK_DATA, _, payload)) = self.parse_control(packet) else {
                     return Ok(Some(Packet::Other));

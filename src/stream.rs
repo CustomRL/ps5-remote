@@ -7,23 +7,27 @@
 use crate::ecdh::Ecdh;
 use crate::feedback::{ControllerState, Feedback, Out};
 use crate::gkcrypt::GkCrypt;
-use crate::protobuf::{self as pb, field_bytes, field_varint};
+use crate::protobuf::{self as pb, Value, field_bytes, field_varint};
 use crate::rpcrypt::RpCrypt;
 use crate::takion::{self, Packet, Takion};
+use crate::video::{self, Assembled, Assembler};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use std::error::Error;
 use std::net::IpAddr;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 // TakionMessage.type values from takion.proto.
 pub const MSG_BIG: u64 = 0;
 pub const MSG_BANG: u64 = 1;
 pub const MSG_HEARTBEAT: u64 = 3;
+const MSG_CORRUPTFRAME: u64 = 5;
 pub const MSG_DISCONNECT: u64 = 8;
 pub const MSG_STREAMINFO: u64 = 13;
 pub const MSG_STREAMINFOACK: u64 = 14;
 pub const MSG_CONTROLLERCONNECTION: u64 = 21;
+const MSG_IDRREQUEST: u64 = 25;
 /// ControllerConnectionPayload.ControllerType.DUALSENSE
 const CONTROLLER_DUALSENSE: u64 = 6;
 
@@ -44,6 +48,27 @@ pub struct Stream {
     av_since_report: u16,
     pub av_packets: u64,
     pub bad_macs: u64,
+    video: Assembler,
+    /// H.264 SPS/PPS for each adaptive stream, from STREAMINFO.
+    video_headers: Vec<Vec<u8>>,
+    header_sent_for: Option<u8>,
+    last_idr_request: Option<Instant>,
+    /// Finished H.264 frames go here.
+    pub video_out: Option<Sender<Vec<u8>>>,
+    pub frames: u64,
+    pub frames_lost: u64,
+}
+
+/// The video header of each ResolutionPayload in a STREAMINFO message.
+fn video_headers(raw: &[u8]) -> Vec<Vec<u8>> {
+    let info = pb::parse(raw).and_then(|f| pb::get_bytes(&f, 15).and_then(pb::parse)).unwrap_or_default();
+    info.iter()
+        .filter_map(|(field, v)| match v {
+            Value::Bytes(b) if *field == 1 => pb::parse(b),
+            _ => None,
+        })
+        .filter_map(|res| pb::get_bytes(&res, 3).map(<[u8]>::to_vec))
+        .collect()
 }
 
 /// TakionMessage { type, <payload field>: payload }.
@@ -74,18 +99,25 @@ impl Stream {
             av_since_report: 0,
             av_packets: 0,
             bad_macs: 0,
+            video: Assembler::default(),
+            video_headers: Vec::new(),
+            header_sent_for: None,
+            last_idr_request: None,
+            video_out: None,
+            frames: 0,
+            frames_lost: 0,
         };
         let mut handshake_key = [0u8; 16];
         getrandom::fill(&mut handshake_key)?;
         let ecdh = Ecdh::new()?;
         s.send_big(rpcrypt, session_id, &handshake_key, &ecdh)?;
 
-        let mut early_streaminfo = false;
+        let mut streaminfo = None;
         let bang = loop {
             let (msg_type, raw) = s.expect_message("BANG")?;
             match msg_type {
                 MSG_BANG => break raw,
-                MSG_STREAMINFO => early_streaminfo = true,
+                MSG_STREAMINFO => streaminfo = Some(raw),
                 _ => {}
             }
         };
@@ -102,8 +134,18 @@ impl Stream {
         s.takion.crypt_local = Some(GkCrypt::new(2, &handshake_key, &secret));
         s.takion.crypt_remote = Some(GkCrypt::new(3, &handshake_key, &secret));
 
-        while !early_streaminfo {
-            early_streaminfo = s.expect_message("STREAMINFO")?.0 == MSG_STREAMINFO;
+        let streaminfo = loop {
+            if let Some(raw) = streaminfo.take() {
+                break raw;
+            }
+            let (msg_type, raw) = s.expect_message("STREAMINFO")?;
+            if msg_type == MSG_STREAMINFO {
+                streaminfo = Some(raw);
+            }
+        };
+        s.video_headers = video_headers(&streaminfo);
+        if s.video_headers.is_empty() {
+            return Err("STREAMINFO had no video header".into());
         }
         s.takion.send_data(true, 1, 9, &message(MSG_STREAMINFOACK, None))?;
 
@@ -196,15 +238,57 @@ impl Stream {
                     let msg_type = pb::get_varint(&fields, 1).ok_or("PS5 message has no type")?;
                     return Ok(Some((msg_type, payload)));
                 }
-                Some(Packet::Av) => {
+                Some(Packet::Av(packet)) => {
                     self.av_packets += 1;
                     self.av_since_report = self.av_since_report.saturating_add(1);
+                    self.handle_av(&packet)?;
                 }
                 Some(Packet::BadMac) => self.bad_macs += 1,
                 _ => {}
             }
         }
         Ok(None)
+    }
+
+    /// Decrypts a video unit and feeds it to frame assembly. Audio is phase 6.
+    fn handle_av(&mut self, packet: &[u8]) -> Result<(), Box<dyn Error>> {
+        let (Some(h), Some(crypt)) = (video::parse_av(packet), &self.takion.crypt_remote) else { return Ok(()) };
+        if !h.is_video {
+            return Ok(());
+        }
+        let mut data = packet[h.data_offset..].to_vec();
+        crypt.decrypt(h.key_pos as u64 + 16, &mut data);
+        for done in self.video.push(&h, data) {
+            match done {
+                Assembled::Frame(mut frame) => {
+                    self.frames += 1;
+                    // The decoder needs the stream's SPS/PPS before its first frame.
+                    if self.header_sent_for != Some(h.adaptive_stream_index) {
+                        if let Some(header) = self.video_headers.get(h.adaptive_stream_index as usize) {
+                            frame.splice(0..0, header.iter().copied());
+                        }
+                        self.header_sent_for = Some(h.adaptive_stream_index);
+                    }
+                    if let Some(out) = &self.video_out {
+                        let _ = out.send(frame);
+                    }
+                }
+                Assembled::Lost { start, end } => {
+                    self.frames_lost += end.wrapping_sub(start) as u64 + 1;
+                    // Like chiaki: report the corrupt range; and ask for a fresh
+                    // keyframe (at most once a second) so the picture recovers.
+                    let mut range = Vec::new();
+                    field_varint(&mut range, 1, start as u64);
+                    field_varint(&mut range, 2, end as u64);
+                    self.takion.send_data(true, 1, 2, &message(MSG_CORRUPTFRAME, Some((6, &range))))?;
+                    if self.last_idr_request.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        self.takion.send_data(true, 1, 2, &message(MSG_IDRREQUEST, None))?;
+                        self.last_idr_request = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn heartbeat(&mut self) -> Result<(), Box<dyn Error>> {
