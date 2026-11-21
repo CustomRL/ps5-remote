@@ -7,7 +7,7 @@ use crate::gkcrypt::GkCrypt;
 use std::error::Error;
 use std::io;
 use std::net::{IpAddr, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 9296;
 const TYPE_CONTROL: u8 = 0;
@@ -44,6 +44,13 @@ pub struct Takion {
     key_pos_local: u64,
     pub crypt_local: Option<GkCrypt>,
     pub crypt_remote: Option<GkCrypt>,
+    /// Newest packet index seen for video and audio.
+    last_av_index: [Option<u16>; 2],
+    /// AV packets that never arrived, judged by index gaps.
+    pub missing_av_packets: u64,
+    last_recv_return: Option<Instant>,
+    /// Longest time the thread spent away from the socket between reads.
+    pub longest_away: Duration,
 }
 
 /// Room for keyframe bursts. At 40 Mbit/s, Windows' 64 KB default (chiaki sets
@@ -108,6 +115,10 @@ impl Takion {
             key_pos_local: 0,
             crypt_local: None,
             crypt_remote: None,
+            last_av_index: [None; 2],
+            missing_av_packets: 0,
+            last_recv_return: None,
+            longest_away: Duration::ZERO,
         };
 
         let mut init = t.header(0, CHUNK_INIT, 0, 0x10);
@@ -260,9 +271,14 @@ impl Takion {
 
     /// One datagram, or None after `timeout`. Data chunks are acked here.
     pub fn recv(&mut self, timeout: Duration) -> Result<Option<Packet>, Box<dyn Error>> {
+        if let Some(t) = self.last_recv_return {
+            self.longest_away = self.longest_away.max(t.elapsed());
+        }
         self.sock.set_read_timeout(Some(timeout))?;
         let mut buf = vec![0u8; 2048];
-        let n = match self.sock.recv(&mut buf) {
+        let result = self.sock.recv(&mut buf);
+        self.last_recv_return = Some(Instant::now());
+        let n = match result {
             Ok(n) => n,
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
             Err(e) => return Err(e.into()),
@@ -272,6 +288,23 @@ impl Takion {
             return Ok(Some(Packet::Other));
         }
         let packet_type = packet[0] & 0xf;
+        if matches!(packet_type, TYPE_VIDEO | TYPE_AUDIO) && packet.len() >= 3 {
+            // Count gaps in each type's packet index as packets arrive, so loss on
+            // the network can be told apart from loss in our own processing.
+            let index = u16::from_be_bytes([packet[1], packet[2]]);
+            let last = &mut self.last_av_index[(packet_type == TYPE_AUDIO) as usize];
+            if let Some(prev) = *last {
+                let step = index.wrapping_sub(prev);
+                if step == 0 || step >= 0x8000 {
+                    // duplicate or late: not a gap, and not the newest
+                } else {
+                    self.missing_av_packets += step as u64 - 1;
+                    *last = Some(index);
+                }
+            } else {
+                *last = Some(index);
+            }
+        }
         if let (Some(crypt), Some((mac_off, pos_off))) = (&self.crypt_remote, mac_offsets(packet_type)) {
             if packet.len() < pos_off + 4 {
                 return Ok(Some(Packet::BadMac));

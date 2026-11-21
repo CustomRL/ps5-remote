@@ -49,6 +49,7 @@ pub struct Stream {
     feedback: Feedback,
     last_congestion: Instant,
     av_since_report: u16,
+    missing_at_report: u64,
     pub av_packets: u64,
     pub bad_macs: u64,
     video: Assembler,
@@ -66,6 +67,14 @@ pub struct Stream {
     pub frames_lost: u64,
     /// H.264 bytes received, to measure the bitrate the PS5 actually sends.
     pub video_bytes: u64,
+}
+
+/// (received, lost) for a congestion report. Like chiaki, reported loss is capped
+/// at 5% (its default packet_loss_reported_max) so one bad burst can't crash the bitrate.
+fn congestion_report(received: u64, lost: u64) -> (u16, u16) {
+    let total = received + lost;
+    let lost = lost.min(total / 20);
+    ((total - lost).min(u16::MAX as u64) as u16, lost.min(u16::MAX as u64) as u16)
 }
 
 /// The video header of each ResolutionPayload in a STREAMINFO message.
@@ -106,6 +115,7 @@ impl Stream {
             feedback: Feedback::new(),
             last_congestion: Instant::now(),
             av_since_report: 0,
+            missing_at_report: 0,
             av_packets: 0,
             bad_macs: 0,
             video: Assembler::default(),
@@ -241,8 +251,12 @@ impl Stream {
             let due = self.feedback.tick();
             self.send_feedback(due)?;
             if self.last_congestion.elapsed() >= CONGESTION_INTERVAL {
-                // ponytail: reports no loss; chiaki counts gaps in AV sequence numbers.
-                self.takion.send_congestion(self.av_since_report, 0)?;
+                // Real loss lets the PS5 lower its bitrate. Reporting none kept it
+                // sending 24 Mbit/s into ~3.7% loss on the dev LAN.
+                let lost = self.takion.missing_av_packets - self.missing_at_report;
+                self.missing_at_report = self.takion.missing_av_packets;
+                let (received, lost) = congestion_report(self.av_since_report as u64, lost);
+                self.takion.send_congestion(received, lost)?;
                 self.av_since_report = 0;
                 self.last_congestion = Instant::now();
             }
@@ -316,6 +330,13 @@ impl Stream {
         Ok(())
     }
 
+    /// (AV packets missing on arrival, longest time away from the socket since
+    /// the last call). Resets the second.
+    pub fn net_stats(&mut self) -> (u64, Duration) {
+        let away = std::mem::take(&mut self.takion.longest_away);
+        (self.takion.missing_av_packets, away)
+    }
+
     /// Video frames that FEC rebuilt instead of dropping.
     pub fn frames_recovered(&self) -> u64 {
         self.video.recovered
@@ -329,5 +350,18 @@ impl Stream {
         let mut payload = Vec::new();
         field_bytes(&mut payload, 1, b"Client Disconnecting");
         Ok(self.takion.send_data(true, 1, 1, &message(MSG_DISCONNECT, Some((10, &payload))))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn congestion_report_caps_loss_at_five_percent() {
+        assert_eq!(congestion_report(400, 0), (400, 0));
+        assert_eq!(congestion_report(390, 10), (390, 10)); // 2.5%: reported as is
+        assert_eq!(congestion_report(300, 100), (380, 20)); // 25%: capped to 5% of 400
+        assert_eq!(congestion_report(0, 0), (0, 0));
     }
 }
