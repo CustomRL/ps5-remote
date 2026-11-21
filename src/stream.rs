@@ -1,0 +1,187 @@
+//! The stream connection on top of Takion, ported from chiaki-ng
+//! lib/src/streamconnection.c: we send BIG (launch spec and our ECDH key), the
+//! PS5 answers BANG (its key), then STREAMINFO, which we ack. After that the
+//! PS5 streams video and audio. We send a heartbeat every second and end with
+//! DISCONNECT, which is what lets the PS5 close the session at once.
+
+use crate::ecdh::Ecdh;
+use crate::gkcrypt::GkCrypt;
+use crate::protobuf::{self as pb, field_bytes, field_varint};
+use crate::rpcrypt::RpCrypt;
+use crate::takion::{Packet, Takion};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use std::error::Error;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+// TakionMessage.type values from takion.proto.
+pub const MSG_BIG: u64 = 0;
+pub const MSG_BANG: u64 = 1;
+pub const MSG_HEARTBEAT: u64 = 3;
+pub const MSG_DISCONNECT: u64 = 8;
+pub const MSG_STREAMINFO: u64 = 13;
+pub const MSG_STREAMINFOACK: u64 = 14;
+
+/// Takion protocol version chiaki uses for a PS5.
+const CLIENT_VERSION: u64 = 12;
+/// chiaki's fallback values when it skips its MTU/RTT probe ("senkusha").
+const MTU: usize = 1454;
+const RTT_MS: u32 = 1;
+const CONGESTION_INTERVAL: Duration = Duration::from_millis(200);
+
+/// chiaki-ng lib/src/launchspec.c with the PS5 extras, for 720p60 H.264 at 10 Mbit/s.
+const LAUNCH_SPEC: &str = r#"{"sessionId":"sessionId4321","streamResolutions":[{"resolution":{"width":1280,"height":720},"maxFps":60,"score":10}],"network":{"bwKbpsSent":10000,"bwLoss":0.001000,"mtu":@MTU@,"rtt":@RTT@,"ports":[53,2053]},"slotId":1,"appSpecification":{"minFps":30,"minBandwidth":0,"extTitleId":"ps3","version":1,"timeLimit":1,"startTimeout":100,"afkTimeout":100,"afkTimeoutDisconnect":100},"konan":{"ps3AccessToken":"accessToken","ps3RefreshToken":"refreshToken"},"requestGameSpecification":{"model":"bravia_tv","platform":"android","audioChannels":"5.1","language":"sp","acceptButton":"X","connectedControllers":["xinput","ds3","ds4"],"yuvCoefficient":"bt601","videoEncoderProfile":"hw4.1","audioEncoderProfile":"audio1","adaptiveStreamMode": "resize"},"userProfile":{"onlineId":"psnId","npId":"npId","region":"US","languagesUsed":["en","jp"]},"videoCodec":"avc","dynamicRange":"SDR","handshakeKey":"@KEY@"}"#;
+
+pub struct Stream {
+    takion: Takion,
+    last_congestion: Instant,
+    av_since_report: u16,
+    pub av_packets: u64,
+    pub bad_macs: u64,
+}
+
+/// TakionMessage { type, <payload field>: payload }.
+fn message(msg_type: u64, payload: Option<(u32, &[u8])>) -> Vec<u8> {
+    let mut m = Vec::new();
+    field_varint(&mut m, 1, msg_type);
+    if let Some((field, bytes)) = payload {
+        field_bytes(&mut m, field, bytes);
+    }
+    m
+}
+
+/// The reason string of a DISCONNECT message.
+pub fn disconnect_reason(raw: &[u8]) -> String {
+    let fields = pb::parse(raw).unwrap_or_default();
+    let reason = pb::get_bytes(&fields, 10).and_then(pb::parse).and_then(|f| pb::get_bytes(&f, 1).map(<[u8]>::to_vec));
+    String::from_utf8_lossy(&reason.unwrap_or_default()).into_owned()
+}
+
+impl Stream {
+    /// Runs the whole setup: Takion handshake, BIG/BANG, STREAMINFO.
+    /// `rpcrypt` is the session's ctrl crypt (it encrypts the launch spec).
+    pub fn start(ps5: IpAddr, rpcrypt: &RpCrypt, session_id: &str) -> Result<Self, Box<dyn Error>> {
+        let mut s = Stream {
+            takion: Takion::connect(ps5)?,
+            last_congestion: Instant::now(),
+            av_since_report: 0,
+            av_packets: 0,
+            bad_macs: 0,
+        };
+        let mut handshake_key = [0u8; 16];
+        getrandom::fill(&mut handshake_key)?;
+        let ecdh = Ecdh::new()?;
+        s.send_big(rpcrypt, session_id, &handshake_key, &ecdh)?;
+
+        let mut early_streaminfo = false;
+        let bang = loop {
+            let (msg_type, raw) = s.expect_message("BANG")?;
+            match msg_type {
+                MSG_BANG => break raw,
+                MSG_STREAMINFO => early_streaminfo = true,
+                _ => {}
+            }
+        };
+        let fields = pb::parse(&bang).ok_or("PS5 sent a malformed BANG")?;
+        let bang = pb::parse(pb::get_bytes(&fields, 3).ok_or("BANG has no payload")?).ok_or("malformed BANG payload")?;
+        if pb::get_varint(&bang, 4) != Some(1) {
+            return Err("PS5 rejected our protocol version (BANG version_accepted = false)".into());
+        }
+        if pb::get_varint(&bang, 3) != Some(1) {
+            return Err("PS5 rejected our key (BANG encrypted_key_accepted = false)".into());
+        }
+        let remote_key = pb::get_bytes(&bang, 8).ok_or("BANG has no ECDH key")?;
+        let secret = ecdh.shared_secret(remote_key)?;
+        s.takion.crypt_local = Some(GkCrypt::new(2, &handshake_key, &secret));
+        s.takion.crypt_remote = Some(GkCrypt::new(3, &handshake_key, &secret));
+
+        while !early_streaminfo {
+            early_streaminfo = s.expect_message("STREAMINFO")?.0 == MSG_STREAMINFO;
+        }
+        s.takion.send_data(true, 1, 9, &message(MSG_STREAMINFOACK, None))?;
+        Ok(s)
+    }
+
+    fn send_big(&mut self, rpcrypt: &RpCrypt, session_id: &str, handshake_key: &[u8; 16], ecdh: &Ecdh) -> Result<(), Box<dyn Error>> {
+        let json = LAUNCH_SPEC
+            .replace("@MTU@", &MTU.to_string())
+            .replace("@RTT@", &RTT_MS.to_string())
+            .replace("@KEY@", &B64.encode(handshake_key));
+        // chiaki encrypts zeros (JSON length + its trailing NUL) and XORs the JSON in.
+        let mut spec = vec![0u8; json.len() + 1];
+        rpcrypt.encrypt(0, &mut spec);
+        spec.iter_mut().zip(json.bytes()).for_each(|(s, j)| *s ^= j);
+
+        let (pub_key, sig) = ecdh.public_key_and_sig(handshake_key);
+        let mut big = Vec::new();
+        field_varint(&mut big, 1, CLIENT_VERSION);
+        field_bytes(&mut big, 2, session_id.as_bytes());
+        field_bytes(&mut big, 3, B64.encode(&spec).as_bytes());
+        field_bytes(&mut big, 4, &[0; 4]); // encrypted_key: chiaki sends 4 zero bytes
+        field_bytes(&mut big, 5, &pub_key);
+        field_bytes(&mut big, 6, &sig);
+        let msg = message(MSG_BIG, Some((2, &big)));
+
+        // Split like chiaki: the first chunk has room for 26 bytes of overhead, later ones 25.
+        let mtu = MTU - 50;
+        let mut rest = &msg[..];
+        let mut first = true;
+        while mtu < rest.len() + if first { 26 } else { 25 } {
+            let (chunk, tail) = rest.split_at(mtu - if first { 26 } else { 25 });
+            self.takion.send_data(first, 0, 1, chunk)?;
+            rest = tail;
+            first = false;
+        }
+        Ok(self.takion.send_data(first, 1, 1, rest)?)
+    }
+
+    /// Waits up to 5 s (chiaki's timeout) for the next protobuf message.
+    /// A DISCONNECT from the PS5 becomes an error.
+    fn expect_message(&mut self, what: &str) -> Result<(u64, Vec<u8>), Box<dyn Error>> {
+        match self.next_message(Duration::from_secs(5))? {
+            Some((MSG_DISCONNECT, raw)) => Err(format!("PS5 disconnected: {}", disconnect_reason(&raw)).into()),
+            Some(m) => Ok(m),
+            None => Err(format!("timed out waiting for {what}").into()),
+        }
+    }
+
+    /// Next protobuf message as (type, raw bytes), or None after `timeout`.
+    /// Counts video/audio packets and sends congestion reports meanwhile.
+    pub fn next_message(&mut self, timeout: Duration) -> Result<Option<(u64, Vec<u8>)>, Box<dyn Error>> {
+        let deadline = Instant::now() + timeout;
+        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            if self.last_congestion.elapsed() >= CONGESTION_INTERVAL {
+                // ponytail: reports no loss; chiaki counts gaps in AV sequence numbers.
+                self.takion.send_congestion(self.av_since_report, 0)?;
+                self.av_since_report = 0;
+                self.last_congestion = Instant::now();
+            }
+            let wait = left.min(Duration::from_millis(50)).max(Duration::from_millis(1));
+            match self.takion.recv(wait)? {
+                Some(Packet::Data { data_type: 0, payload }) => {
+                    let fields = pb::parse(&payload).ok_or("PS5 sent a malformed protobuf message")?;
+                    let msg_type = pb::get_varint(&fields, 1).ok_or("PS5 message has no type")?;
+                    return Ok(Some((msg_type, payload)));
+                }
+                Some(Packet::Av) => {
+                    self.av_packets += 1;
+                    self.av_since_report = self.av_since_report.saturating_add(1);
+                }
+                Some(Packet::BadMac) => self.bad_macs += 1,
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn heartbeat(&mut self) -> Result<(), Box<dyn Error>> {
+        Ok(self.takion.send_data(true, 1, 1, &message(MSG_HEARTBEAT, None))?)
+    }
+
+    pub fn disconnect(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut payload = Vec::new();
+        field_bytes(&mut payload, 1, b"Client Disconnecting");
+        Ok(self.takion.send_data(true, 1, 1, &message(MSG_DISCONNECT, Some((10, &payload))))?)
+    }
+}

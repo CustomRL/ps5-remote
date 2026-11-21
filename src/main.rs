@@ -1,9 +1,14 @@
 mod credentials;
 mod discovery;
+mod ecdh;
+mod gkcrypt;
 mod http;
+mod protobuf;
 mod regist;
 mod rpcrypt;
 mod session;
+mod stream;
+mod takion;
 
 use std::error::Error;
 use std::net::IpAddr;
@@ -95,6 +100,9 @@ fn connect() -> Result<(), Box<dyn Error>> {
     let ps5 = find_ps5()?;
     let nonce = session::request_session(ps5, &creds)?;
     println!("Step 1 OK: the PS5 accepted the session request.");
+    // chiaki pauses here too ("PS4 doesn't always react right away"). Connecting
+    // at once got the ctrl connection reset in 3 of 3 runs; with this, 3 of 3 worked.
+    std::thread::sleep(Duration::from_millis(100));
 
     let mut ctrl = session::Ctrl::open(ps5, &creds, &nonce)?;
     let server = match ctrl.server_type {
@@ -104,20 +112,51 @@ fn connect() -> Result<(), Box<dyn Error>> {
     };
     println!("Step 2 OK: control connection open. Server type: {server}.");
 
+    // The stream needs the session ID, which the PS5 sends on ctrl first.
     let start = Instant::now();
+    let session_id = loop {
+        if start.elapsed() > Duration::from_secs(10) {
+            return Err("PS5 sent no session ID within 10 s".into());
+        }
+        if let Some((msg_type, payload)) = ctrl.recv()? {
+            if let Some(id) = ctrl.handle(msg_type, &payload)? {
+                break id;
+            }
+        }
+    };
+    // From here ctrl only needs heartbeat replies, so it gets its own thread.
+    std::thread::spawn(move || loop {
+        let result = ctrl.recv().and_then(|m| m.map_or(Ok(None), |(t, p)| ctrl.handle(t, &p)));
+        if let Err(e) = result {
+            eprintln!("control connection: {e}");
+            return;
+        }
+    });
+
+    let mut stream = stream::Stream::start(ps5, &rpcrypt::RpCrypt::for_auth(&nonce, &creds.morning), &session_id)?;
+    println!("Step 3 OK: stream connected (Takion handshake, key exchange, stream info).");
+
+    let start = Instant::now();
+    let mut last_report = Instant::now();
     while start.elapsed() < Duration::from_secs(30) {
-        let Some((msg_type, payload)) = ctrl.recv()? else { continue };
-        let name = match msg_type {
-            session::MSG_SESSION_ID => "session ID",
-            session::MSG_HEARTBEAT_REQ => "heartbeat",
-            _ => "other",
-        };
-        println!("  {:>5.1}s  message 0x{msg_type:x} ({name}), {} bytes", start.elapsed().as_secs_f32(), payload.len());
-        if ctrl.handle(msg_type, &payload)?.is_some() {
-            println!("          got a valid session ID");
+        stream.heartbeat()?;
+        if let Some((msg_type, raw)) = stream.next_message(Duration::from_secs(1))? {
+            if msg_type == stream::MSG_DISCONNECT {
+                return Err(format!("PS5 ended the stream: {}", stream::disconnect_reason(&raw)).into());
+            }
+        }
+        if last_report.elapsed() >= Duration::from_secs(5) {
+            println!(
+                "  {:>4.0}s  {} video/audio packets so far, {} failed the MAC check",
+                start.elapsed().as_secs_f32(),
+                stream.av_packets,
+                stream.bad_macs
+            );
+            last_report = Instant::now();
         }
     }
-    println!("Done after 30 s. The PS5 kept the control connection open.");
+    stream.disconnect()?;
+    println!("Done after 30 s. Sent DISCONNECT.");
     Ok(())
 }
 

@@ -1,0 +1,266 @@
+//! Takion, the SCTP-like protocol the stream runs on (UDP 9296), ported from
+//! chiaki-ng lib/src/takion.c. A packet is one type byte plus a body. Control
+//! packets carry one chunk: tag, 4-byte MAC, key position, chunk type, flags,
+//! length, payload. All integers are big-endian.
+
+use crate::gkcrypt::GkCrypt;
+use std::error::Error;
+use std::io;
+use std::net::{IpAddr, UdpSocket};
+use std::time::Duration;
+
+pub const PORT: u16 = 9296;
+const TYPE_CONTROL: u8 = 0;
+const TYPE_VIDEO: u8 = 2;
+const TYPE_AUDIO: u8 = 3;
+const TYPE_CONGESTION: u8 = 5;
+const CHUNK_DATA: u8 = 0;
+const CHUNK_INIT: u8 = 1;
+const CHUNK_INIT_ACK: u8 = 2;
+const CHUNK_DATA_ACK: u8 = 3;
+const CHUNK_COOKIE: u8 = 0xa;
+const CHUNK_COOKIE_ACK: u8 = 0xb;
+const A_RWND: u32 = 0x19000;
+const STREAMS: u16 = 0x64;
+const HEADER: usize = 16;
+
+pub enum Packet {
+    /// A data chunk (already acked). `data_type` 0 is protobuf.
+    Data { data_type: u8, payload: Vec<u8> },
+    /// Video or audio, still encrypted.
+    Av,
+    /// A packet whose MAC didn't verify; dropped.
+    BadMac,
+    Other,
+}
+
+pub struct Takion {
+    sock: UdpSocket,
+    tag_local: u32,
+    tag_remote: u32,
+    seq_local: u32,
+    key_pos_local: u64,
+    pub crypt_local: Option<GkCrypt>,
+    pub crypt_remote: Option<GkCrypt>,
+}
+
+/// (MAC offset, key position offset) for packet types that carry them.
+fn mac_offsets(packet_type: u8) -> Option<(usize, usize)> {
+    match packet_type {
+        TYPE_CONTROL => Some((5, 9)),
+        TYPE_VIDEO | TYPE_AUDIO => Some((0xa, 0xe)),
+        TYPE_CONGESTION => Some((7, 0xb)),
+        _ => None,
+    }
+}
+
+/// chiaki_takion_packet_mac(): GMAC over the packet with its MAC field zeroed
+/// and, for control and congestion packets, its key position zeroed too.
+/// Leaves the MAC field zeroed.
+fn packet_mac(crypt: &GkCrypt, packet: &mut [u8], key_pos: u64) -> Option<[u8; 4]> {
+    let (mac_off, pos_off) = mac_offsets(packet[0] & 0xf)?;
+    if packet.len() < pos_off + 4 {
+        return None;
+    }
+    packet[mac_off..mac_off + 4].fill(0);
+    let hide_pos = matches!(packet[0] & 0xf, TYPE_CONTROL | TYPE_CONGESTION);
+    let saved: [u8; 4] = packet[pos_off..pos_off + 4].try_into().unwrap();
+    if hide_pos {
+        packet[pos_off..pos_off + 4].fill(0);
+    }
+    let mac = crypt.gmac(key_pos, packet);
+    packet[pos_off..pos_off + 4].copy_from_slice(&saved);
+    Some(mac)
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes(b[..4].try_into().unwrap())
+}
+
+impl Takion {
+    /// UDP socket plus the INIT / INIT_ACK / COOKIE / COOKIE_ACK handshake.
+    pub fn connect(ps5: IpAddr) -> Result<Self, Box<dyn Error>> {
+        let sock = UdpSocket::bind(if ps5.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
+        sock.connect((ps5, PORT))?;
+        let tag_local = getrandom::u32()?;
+        let mut t = Takion {
+            sock,
+            tag_local,
+            tag_remote: 0,
+            seq_local: tag_local,
+            key_pos_local: 0,
+            crypt_local: None,
+            crypt_remote: None,
+        };
+
+        let mut init = t.header(0, CHUNK_INIT, 0, 0x10);
+        init.extend(tag_local.to_be_bytes());
+        init.extend(A_RWND.to_be_bytes());
+        init.extend(STREAMS.to_be_bytes());
+        init.extend(STREAMS.to_be_bytes());
+        init.extend(t.seq_local.to_be_bytes());
+        let ack = t.exchange(&init, CHUNK_INIT_ACK)?;
+        if ack.len() != 0x30 {
+            return Err("PS5 sent a malformed INIT_ACK".into());
+        }
+        t.tag_remote = be32(&ack);
+        let (out_streams, in_streams) = (u16::from_be_bytes([ack[8], ack[9]]), u16::from_be_bytes([ack[10], ack[11]]));
+        if t.tag_remote == 0 || out_streams == 0 || out_streams > STREAMS || in_streams < STREAMS {
+            return Err("PS5 sent unusable INIT_ACK parameters".into());
+        }
+
+        let mut cookie = t.header(0, CHUNK_COOKIE, 0, 0x20);
+        cookie.extend_from_slice(&ack[0x10..0x30]);
+        t.exchange(&cookie, CHUNK_COOKIE_ACK)?;
+        Ok(t)
+    }
+
+    /// Sends a handshake packet and returns the payload of the expected reply.
+    /// Like chiaki: up to 3 tries, other packets are ignored.
+    fn exchange(&mut self, packet: &[u8], want: u8) -> Result<Vec<u8>, Box<dyn Error>> {
+        self.sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+        for _ in 0..3 {
+            self.sock.send(packet)?;
+            let mut buf = [0u8; 1500];
+            loop {
+                let n = match self.sock.recv(&mut buf) {
+                    Ok(n) => n,
+                    Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
+                    Err(e) => return Err(e.into()),
+                };
+                if let Some((chunk, _, payload)) = self.parse_control(&buf[..n]) {
+                    if chunk == want {
+                        return Ok(payload.to_vec());
+                    }
+                }
+            }
+        }
+        Err(format!("PS5 did not answer the stream handshake (waiting for chunk {want:#x})").into())
+    }
+
+    /// Control packet -> (chunk type, chunk flags, payload), if it's addressed to us.
+    fn parse_control<'a>(&self, packet: &'a [u8]) -> Option<(u8, u8, &'a [u8])> {
+        if packet.len() < 1 + HEADER || packet[0] & 0xf != TYPE_CONTROL || be32(&packet[1..]) != self.tag_local {
+            return None;
+        }
+        let len = u16::from_be_bytes([packet[15], packet[16]]) as usize;
+        if packet.len() - 1 != len + 0xc || len < 4 {
+            return None;
+        }
+        Some((packet[13], packet[14], &packet[1 + HEADER..]))
+    }
+
+    fn header(&self, key_pos: u64, chunk: u8, flags: u8, payload_len: usize) -> Vec<u8> {
+        let mut p = vec![TYPE_CONTROL];
+        p.extend(self.tag_remote.to_be_bytes());
+        p.extend([0; 4]); // MAC, filled in by send()
+        p.extend((key_pos as u32).to_be_bytes());
+        p.push(chunk);
+        p.push(flags);
+        p.extend(((payload_len + 4) as u16).to_be_bytes());
+        p
+    }
+
+    /// chiaki_takion_crypt_advance_key_pos(), including its odd rounding
+    /// (size + size % 16). Positions only count once encryption is up.
+    fn advance_key_pos(&mut self, size: usize) -> u64 {
+        if self.crypt_local.is_none() {
+            return 0;
+        }
+        let pos = self.key_pos_local;
+        self.key_pos_local += (size + size % 16) as u64;
+        pos
+    }
+
+    fn send(&self, mut packet: Vec<u8>, key_pos: u64) -> io::Result<()> {
+        if let Some(crypt) = &self.crypt_local {
+            if let Some(mac) = packet_mac(crypt, &mut packet, key_pos) {
+                let (off, _) = mac_offsets(packet[0] & 0xf).unwrap();
+                packet[off..off + 4].copy_from_slice(&mac);
+            }
+        }
+        self.sock.send(&packet).map(|_| ())
+    }
+
+    /// A data chunk. `first` chunks carry a data-type byte (0 = protobuf);
+    /// continuation chunks of a split message don't. Flags 1 marks the last chunk.
+    pub fn send_data(&mut self, first: bool, flags: u8, channel: u16, data: &[u8]) -> io::Result<()> {
+        let key_pos = self.advance_key_pos(data.len());
+        let head = if first { 9 } else { 8 };
+        let mut p = self.header(key_pos, CHUNK_DATA, flags, head + data.len());
+        p.extend(self.seq_local.to_be_bytes());
+        self.seq_local = self.seq_local.wrapping_add(1);
+        p.extend(channel.to_be_bytes());
+        p.extend([0, 0]);
+        if first {
+            p.push(0);
+        }
+        p.extend_from_slice(data);
+        self.send(p, key_pos)
+    }
+
+    fn send_data_ack(&mut self, seq: u32) -> io::Result<()> {
+        let key_pos = self.advance_key_pos(1 + HEADER + 0xc);
+        let mut p = self.header(key_pos, CHUNK_DATA_ACK, 0, 0xc);
+        p.extend(seq.to_be_bytes());
+        p.extend(A_RWND.to_be_bytes());
+        p.extend([0; 4]); // no gap blocks, no duplicates
+        self.send(p, key_pos)
+    }
+
+    /// How many video/audio packets arrived and were lost since the last report.
+    pub fn send_congestion(&mut self, received: u16, lost: u16) -> io::Result<()> {
+        let key_pos = self.advance_key_pos(0xf);
+        let mut p = vec![TYPE_CONGESTION, 0, 0];
+        p.extend(received.to_be_bytes());
+        p.extend(lost.to_be_bytes());
+        p.extend([0; 4]); // MAC
+        p.extend((key_pos as u32).to_be_bytes());
+        self.send(p, key_pos)
+    }
+
+    /// One datagram, or None after `timeout`. Data chunks are acked here.
+    pub fn recv(&mut self, timeout: Duration) -> Result<Option<Packet>, Box<dyn Error>> {
+        self.sock.set_read_timeout(Some(timeout))?;
+        let mut buf = vec![0u8; 2048];
+        let n = match self.sock.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let packet = &mut buf[..n];
+        if packet.is_empty() {
+            return Ok(Some(Packet::Other));
+        }
+        let packet_type = packet[0] & 0xf;
+        if let (Some(crypt), Some((mac_off, pos_off))) = (&self.crypt_remote, mac_offsets(packet_type)) {
+            if packet.len() < pos_off + 4 {
+                return Ok(Some(Packet::BadMac));
+            }
+            // ponytail: 32-bit key positions; chiaki tracks a 64-bit position across
+            // wraparound, which a stream only reaches after about 4 GB.
+            let key_pos = be32(&packet[pos_off..]) as u64;
+            let got: [u8; 4] = packet[mac_off..mac_off + 4].try_into().unwrap();
+            if packet_mac(crypt, packet, key_pos) != Some(got) {
+                return Ok(Some(Packet::BadMac));
+            }
+        }
+        match packet_type {
+            TYPE_VIDEO | TYPE_AUDIO => Ok(Some(Packet::Av)),
+            TYPE_CONTROL => {
+                let Some((CHUNK_DATA, _, payload)) = self.parse_control(packet) else {
+                    return Ok(Some(Packet::Other));
+                };
+                if payload.len() < 9 {
+                    return Ok(Some(Packet::Other));
+                }
+                // ponytail: acks each chunk as it arrives and hands it on unordered;
+                // chiaki reorders by sequence number first. Fine on a quiet LAN.
+                let (seq, data_type, data) = (be32(payload), payload[8], payload[9..].to_vec());
+                self.send_data_ack(seq)?;
+                Ok(Some(Packet::Data { data_type, payload: data }))
+            }
+            _ => Ok(Some(Packet::Other)),
+        }
+    }
+}
