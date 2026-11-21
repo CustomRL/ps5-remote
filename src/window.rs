@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW,
-    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
+    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
     WM_ERASEBKGND, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Result, w};
@@ -75,6 +75,13 @@ impl Window {
     /// The handle, as a plain number so it can go to the video thread.
     pub fn handle(&self) -> isize {
         self.hwnd.0 as isize
+    }
+
+    pub fn set_title(&self, title: &str) {
+        // SAFETY: our own window, on its own thread.
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
+        }
     }
 
     /// Handles waiting window messages. False once the user has closed the window.

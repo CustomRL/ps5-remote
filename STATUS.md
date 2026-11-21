@@ -11,8 +11,7 @@ project must be AGPL-3.0 too if it is ever shared.
    H.265 when Windows has a working HEVC decoder (else H.264), delay capped.
    All video work on the GPU: Media Foundation decodes into D3D11 textures, the
    D3D11 video processor converts colour and scales, a flip-model swap chain
-   presents into a plain Win32 window. The developer confirmed it looks and feels
-   much better (sharper, less lag).
+   presents into a plain Win32 window. The developer confirmed it looks and feels better.
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. **Code done (report 0x31, CRC-32 output); USB
     regression-checked; not yet tried over Bluetooth.**
@@ -20,6 +19,8 @@ project must be AGPL-3.0 too if it is ever shared.
     them** (~100 packets/s, on the DualSense's actuators via its sound device,
     channels 3-4; else as rumble). Triggers unverified: a 2 min game session
     sent only 1 trigger command.
+12. Window title names the running game (discovery's `running-app-name`, polled
+    every 5 s). **Code done; PS5 answers discovery mid-session; not yet seen with a game.**
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -28,7 +29,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - `dualsense.rs` USB HID input and output reports; `feedback.rs` input packets; `haptics.rs` haptics.
 - `video.rs` AV header, frame assembly, codec; `fec.rs` Reed-Solomon.
 - `mfdecode.rs` GPU decoding; `render.rs` GPU colour/scaling/present; `window.rs` the Win32 window.
-- `audio.rs` Opus to cpal; `play.rs` the session runner (window, network, DualSense, video threads).
+- `audio.rs` Opus to cpal; `play.rs` the session runner (window, title, network, DualSense, video threads).
 
 ## Verified (2026-11-21, real PS5 unless noted)
 - 35 unit tests (+1 ignored, needs the GPU: `cargo test -- --ignored decoders_start`); vectors from chiaki-ng.

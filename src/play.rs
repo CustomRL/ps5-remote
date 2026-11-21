@@ -7,6 +7,7 @@
 
 use crate::audio::{self, Audio};
 use crate::credentials;
+use crate::discovery;
 use crate::dualsense;
 use crate::feedback::{self, ControllerState};
 use crate::haptics::{self, Haptics};
@@ -140,7 +141,11 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
         let (stop, stats) = (stop.clone(), stats.clone());
         thread::spawn(move || network_loop(stream, pad, &stop, max_secs, &stats).map_err(|e| e.to_string()))
     };
+    let titles = title_thread(ps5);
     while window.pump() && !stop.load(Ordering::Relaxed) && !net.is_finished() {
+        if let Ok(title) = titles.try_recv() {
+            window.set_title(&title);
+        }
         thread::sleep(Duration::from_millis(5));
     }
     stop.store(true, Ordering::Relaxed);
@@ -233,6 +238,32 @@ fn network_loop(
     stream.disconnect()?;
     println!("Sent DISCONNECT after {:.0} s.", start.elapsed().as_secs_f32());
     result
+}
+
+/// Window titles naming the running game, from the PS5's discovery replies
+/// (polled every 5 s). A missed reply keeps the current title.
+fn title_thread(ps5: IpAddr) -> Receiver<String> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut last = String::from("PS5 Remote");
+        loop {
+            let host = discovery::search(Duration::from_secs(1)).ok().and_then(|h| h.into_iter().find(|h| h.addr.ip() == ps5));
+            if let Some(host) = host {
+                let title = match host.headers.get("running-app-name") {
+                    Some(game) => format!("{game} - PS5 Remote"),
+                    None => String::from("PS5 Remote"),
+                };
+                if title != last {
+                    last = title.clone();
+                    if tx.send(title).is_err() {
+                        return;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_secs(5));
+        }
+    });
+    rx
 }
 
 /// Reads the DualSense on its own thread and passes on each changed state; also
