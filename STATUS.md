@@ -9,8 +9,8 @@ project must be AGPL-3.0 too if it is ever shared.
 2. Pairing: link with the PIN and save the keys. **Done, verified.**
 3. Session: session request, ctrl connection, stream connection over Takion
    (ECDH, GKCrypt, clean DISCONNECT). **Done, verified.**
-4. Controller: send DualSense input to the PS5. **Code done; smoke-tested.
-   Not yet confirmed that the PS5 reacts to presses (check on the TV).**
+4. Controller: send DualSense input to the PS5. **Done, verified: the PS5
+   reacted on the TV. Sticks and triggers were not checked separately.**
 5. Video: decrypt, reassemble and decode the stream; show it in a window.
 6. Audio.
 
@@ -33,6 +33,8 @@ project must be AGPL-3.0 too if it is ever shared.
 - `connect 20`, with Steam running: the DualSense opened over USB, the stream
   stayed up with input packets going out (0 MAC failures), and the run ended
   with DISCONNECT. No buttons were pressed in that run.
+- `connect 60` run by the developer: every press was logged, the PS5 reacted
+  on the TV, and the stream stayed up for 60 s with 0 MAC failures.
 
 ## Untested
 - A discovery reply from a PS5 in rest mode (620). Waking from rest mode is not built.
@@ -53,8 +55,7 @@ project must be AGPL-3.0 too if it is ever shared.
   captured. Run it in a normal PowerShell window with `$env:PYTHONUTF8 = "1"`.
 
 ## Next
-- Confirm on the TV that buttons and sticks move the PS5 menu.
-- Then phase 5 (video). The reference is chiaki-ng `videoreceiver.c`,
+- Phase 5 (video). The reference is chiaki-ng `videoreceiver.c`,
   `frameprocessor.c`, `fec.c` and the AV packet parsing in `takion.c`.
 
 ## Commands
