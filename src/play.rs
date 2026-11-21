@@ -10,7 +10,8 @@ use crate::color;
 use crate::credentials;
 use crate::dualsense;
 use crate::feedback::{self, ControllerState};
-use crate::mfdecode::MfDecoder;
+use crate::mfdecode::{self, MfDecoder};
+use crate::video::Codec;
 use crate::rpcrypt::RpCrypt;
 use crate::session::{self, Ctrl};
 use crate::stream::{self, Stream};
@@ -57,7 +58,12 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
     // at once got the ctrl connection reset in 3 of 3 runs; with this, 3 of 3 worked.
     thread::sleep(Duration::from_millis(100));
 
-    let mut ctrl = Ctrl::open(ps5, &creds, &nonce)?;
+    // H.265 looks better at the same bitrate, but Windows can only decode it with
+    // Microsoft's HEVC Video Extensions installed.
+    let codec = if mfdecode::has_decoder(Codec::H265) { Codec::H265 } else { Codec::H264 };
+    println!("Codec: {codec:?}.");
+
+    let mut ctrl = Ctrl::open(ps5, &creds, &nonce, codec)?;
     let server = match ctrl.server_type {
         Some(2) => "PS5".to_string(),
         Some(t) => format!("unexpected type {t}, so decryption is probably wrong"),
@@ -86,7 +92,7 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
         }
     });
 
-    let mut stream = Stream::start(ps5, &RpCrypt::for_auth(&nonce, &creds.morning), &session_id)?;
+    let mut stream = Stream::start(ps5, &RpCrypt::for_auth(&nonce, &creds.morning), &session_id, codec)?;
     println!("Step 3 OK: stream connected (Takion handshake, key exchange, stream info).");
 
     // Audio is optional: the session still runs without an output device.
@@ -119,7 +125,7 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
     stream.video_out = Some(frames_tx);
     let (pictures_tx, pictures_rx) = mpsc::sync_channel(2);
     let stats = Arc::new(DecodeStats::default());
-    decoder_thread(frames_rx, pictures_tx, stats.clone());
+    decoder_thread(codec, frames_rx, pictures_tx, stats.clone());
 
     let net = {
         let stop = stop.clone();
@@ -242,25 +248,20 @@ fn controller_thread() -> Result<Receiver<ControllerState>, Box<dyn Error>> {
 /// jumps ahead. Without a cap, a slow stretch left the picture ~2 s behind.
 const MAX_FRAMES_BEHIND: usize = 6;
 
-/// True if the H.264 frame contains an IDR (keyframe) NAL unit, type 5. The
-/// start code 00 00 01 can't occur inside a NAL unit (emulation prevention).
-fn is_keyframe(frame: &[u8]) -> bool {
-    frame.windows(4).any(|w| w[..3] == [0, 0, 1] && w[3] & 0x1f == 5)
-}
-
-/// Decodes H.264 frames into pictures. If the window falls behind, pictures are
+/// Decodes frames into pictures. If the window falls behind, pictures are
 /// dropped. Frames can't simply be dropped (each builds on the last), so when the
 /// decoder lags too far it skips to the newest keyframe, or asks the PS5 for one.
-fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stats: Arc<DecodeStats>) {
+fn decoder_thread(codec: Codec, frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stats: Arc<DecodeStats>) {
     let colour = colour_thread(pictures, stats.clone());
     thread::spawn(move || {
-        let mut decoder = match VideoDecoder::new() {
+        let mut decoder = match VideoDecoder::new(codec) {
             Ok(d) => d,
-            Err(e) => return eprintln!("could not start an H.264 decoder: {e}"),
+            Err(e) => return eprintln!("could not start a video decoder: {e}"),
         };
         let mut waiting_for_keyframe = false;
-        // The first frame carries the SPS/PPS header, so it is never skipped.
+        // The first frame carries the stream header (SPS/PPS), so it is never skipped.
         let mut fed_any = false;
+        let is_keyframe = |f: &[u8]| codec.is_keyframe(f);
         while let Ok(first) = frames.recv() {
             let mut queue: Vec<Vec<u8>> = std::iter::once(first).chain(frames.try_iter()).collect();
             if fed_any && queue.len() > MAX_FRAMES_BEHIND {
@@ -302,16 +303,17 @@ enum VideoDecoder {
 }
 
 impl VideoDecoder {
-    fn new() -> Result<Self, Box<dyn Error>> {
-        match MfDecoder::new() {
+    fn new(codec: Codec) -> Result<Self, Box<dyn Error>> {
+        match MfDecoder::new(codec) {
             Ok(d) => {
-                println!("Video decoder: Windows Media Foundation.");
+                println!("Video decoder: Windows Media Foundation ({codec:?}).");
                 Ok(VideoDecoder::MediaFoundation(d))
             }
-            Err(e) => {
+            Err(e) if codec == Codec::H264 => {
                 println!("Video decoder: openh264 (Media Foundation unavailable: {e}).");
                 Ok(VideoDecoder::OpenH264(Decoder::new()?))
             }
+            Err(e) => Err(format!("no {codec:?} decoder: {e}").into()),
         }
     }
 
@@ -454,14 +456,6 @@ mod tests {
         assert_eq!(fit(1920, 1080, 1600, 900), (1600, 900, 0, 0));
         assert_eq!(fit(1920, 1080, 1000, 1000), (1000, 563, 0, 218));
         assert_eq!(fit(1920, 1080, 3000, 1080), (1920, 1080, 540, 0));
-    }
-
-    #[test]
-    fn finds_keyframes_by_nal_type() {
-        let sps_pps_idr = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9];
-        let p_frame = [0, 0, 0, 1, 0x41, 9, 9, 9];
-        assert!(is_keyframe(&sps_pps_idr));
-        assert!(!is_keyframe(&p_frame));
     }
 
     #[test]

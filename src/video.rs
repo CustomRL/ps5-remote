@@ -6,6 +6,44 @@
 const TYPE_VIDEO: u8 = 2;
 const TYPE_AUDIO: u8 = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Codec {
+    H264,
+    /// H.265 / HEVC: chiaki-ng's PS5 default; better quality at the same bitrate.
+    H265,
+}
+
+impl Codec {
+    /// RP-StreamingType in the ctrl request (chiaki: 1 = H.264, 2 = H.265 SDR).
+    pub fn streaming_type(self) -> u32 {
+        match self {
+            Codec::H264 => 1,
+            Codec::H265 => 2,
+        }
+    }
+
+    /// "videoCodec" in the launch spec.
+    pub fn launch_spec_name(self) -> &'static str {
+        match self {
+            Codec::H264 => "avc",
+            Codec::H265 => "hevc",
+        }
+    }
+
+    /// True if the frame contains a keyframe NAL unit: H.264 IDR (type 5) or an
+    /// H.265 random access point (types 16-21). The start code 00 00 01 can't
+    /// occur inside a NAL unit (emulation prevention), so a byte scan is exact.
+    pub fn is_keyframe(self, frame: &[u8]) -> bool {
+        frame.windows(4).any(|w| {
+            w[..3] == [0, 0, 1]
+                && match self {
+                    Codec::H264 => w[3] & 0x1f == 5,
+                    Codec::H265 => (16..=21).contains(&(w[3] >> 1 & 0x3f)),
+                }
+        })
+    }
+}
+
 pub struct AvHeader {
     pub is_video: bool,
     /// DualSense haptics sent as audio; not for the speakers.
@@ -178,6 +216,19 @@ mod tests {
             adaptive_stream_index: 0,
             data_offset: 0,
         }
+    }
+
+    #[test]
+    fn finds_keyframes_per_codec() {
+        let h264_idr = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 9, 9];
+        let h264_p = [0, 0, 0, 1, 0x41, 9, 9, 9];
+        assert!(Codec::H264.is_keyframe(&h264_idr));
+        assert!(!Codec::H264.is_keyframe(&h264_p));
+        // H.265: VPS (32), SPS (33), PPS (34), then IDR_W_RADL (19); a trailing picture is type 1.
+        let h265_idr = [0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1, 0, 0, 1, 0x26, 1, 9];
+        let h265_p = [0, 0, 0, 1, 0x02, 1, 9, 9];
+        assert!(Codec::H265.is_keyframe(&h265_idr));
+        assert!(!Codec::H265.is_keyframe(&h265_p));
     }
 
     #[test]

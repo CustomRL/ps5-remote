@@ -5,6 +5,7 @@
 use crate::credentials::Credentials;
 use crate::http;
 use crate::rpcrypt::RpCrypt;
+use crate::video::Codec;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use std::error::Error;
@@ -76,7 +77,7 @@ pub struct Ctrl {
 }
 
 impl Ctrl {
-    pub fn open(ps5: IpAddr, creds: &Credentials, nonce: &[u8; 16]) -> Result<Self, Box<dyn Error>> {
+    pub fn open(ps5: IpAddr, creds: &Credentials, nonce: &[u8; 16], codec: Codec) -> Result<Self, Box<dyn Error>> {
         let mut ctrl = Ctrl {
             tcp: connect(ps5)?,
             crypt: RpCrypt::for_auth(nonce, &creds.morning),
@@ -95,7 +96,7 @@ impl Ctrl {
         let did = ctrl.encrypt_b64(&did);
         let os_type = ctrl.encrypt_b64(b"Win10.0.0\0");
         let bitrate = ctrl.encrypt_b64(&[0; 4]);
-        let streaming_type = ctrl.encrypt_b64(&1u32.to_le_bytes()); // 1 = H.264
+        let streaming_type = ctrl.encrypt_b64(&codec.streaming_type().to_le_bytes());
         let request = format!(
             "GET /sie/ps5/rp/sess/ctrl HTTP/1.1\r\nHost: {ps5}:{PORT}\r\nUser-Agent: remoteplay Windows\r\n\
              Connection: keep-alive\r\nContent-Length: 0\r\nRP-Auth: {auth}\r\nRP-Version: 1.0\r\n\

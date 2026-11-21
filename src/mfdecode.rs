@@ -1,11 +1,13 @@
-//! H.264 decoding with Windows Media Foundation's built-in decoder, in its
-//! low-latency mode (no frame reordering delay). openh264 needed 10-16 ms per
-//! 1080p frame at ~25 Mbit/s: too close to the 16.7 ms of a 60 fps frame.
+//! Video decoding with Windows Media Foundation: the built-in H.264 decoder, or
+//! the H.265 one from Microsoft's HEVC Video Extensions, in low-latency mode
+//! (no frame reordering delay). openh264 needed 10-16 ms per 1080p H.264 frame
+//! at ~25 Mbit/s: too close to the 16.7 ms of a 60 fps frame.
 //! Output is NV12: a Y plane, then one plane of interleaved U and V.
 
+use crate::video::Codec;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
-use windows::core::Result;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree};
+use windows::core::{Error, GUID, Result};
 
 pub struct Nv12 {
     pub width: usize,
@@ -23,18 +25,70 @@ pub struct MfDecoder {
     time: i64,
 }
 
+fn subtype(codec: Codec) -> GUID {
+    match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::H265 => MFVideoFormat_HEVC,
+    }
+}
+
+fn start_mf() -> Result<()> {
+    // SAFETY: plain COM/MF start-up calls; both may be repeated on a thread.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
+    }
+}
+
+/// Synchronous decoders installed for the codec, best first. H.265 comes from
+/// Microsoft's "HEVC Video Extensions"; there's no fixed CLSID for it.
+fn find_decoders(codec: Codec) -> Result<Vec<IMFActivate>> {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype(codec) };
+    let (mut list, mut count) = (std::ptr::null_mut(), 0u32);
+    // SAFETY: MFTEnumEx fills a CoTaskMem array of `count` activates, which we
+    // take ownership of and then free.
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
+            Some(&input),
+            None,
+            &mut list,
+            &mut count,
+        )?;
+        let found = (0..count as usize).filter_map(|i| (*list.add(i)).take()).collect();
+        CoTaskMemFree(Some(list as *const _));
+        Ok(found)
+    }
+}
+
+/// Whether a decoder for the codec actually starts (for H.265 the extension can
+/// be installed and still refuse a setup step, so finding one isn't enough).
+pub fn has_decoder(codec: Codec) -> bool {
+    MfDecoder::new(codec).is_ok()
+}
+
 impl MfDecoder {
     /// Must be called on the thread that will decode (COM is set up per thread).
-    pub fn new() -> Result<Self> {
+    pub fn new(codec: Codec) -> Result<Self> {
+        start_mf()?;
         // SAFETY: plain COM/MF calls; every object is owned by the returned decoder.
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)?;
-            let transform: IMFTransform = CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?;
-            transform.GetAttributes()?.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
+            let transform: IMFTransform = match codec {
+                Codec::H264 => CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER)?,
+                Codec::H265 => find_decoders(codec)?.first().ok_or_else(|| Error::from(MF_E_TOPO_CODEC_NOT_FOUND))?.ActivateObject()?,
+            };
+            // No frame reordering delay. Some decoders don't take the setting; that's fine.
+            if let Ok(attributes) = transform.GetAttributes() {
+                let _ = attributes.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+            }
             let input = MFCreateMediaType()?;
             input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            input.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            input.SetGUID(&MF_MT_SUBTYPE, &subtype(codec))?;
+            // The HEVC decoder won't take an output type without this (H.264's
+            // doesn't care). It's the size we ask the PS5 for; if the stream
+            // differs, the decoder's format-change path renegotiates.
+            input.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080)?;
             transform.SetInputType(0, &input, 0)?;
             let mut decoder = MfDecoder { transform, layout: (0, 0, 0, 0, 0), time: 0 };
             decoder.choose_output()?;
@@ -133,6 +187,23 @@ impl MfDecoder {
             let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             buffer.Unlock()?;
             Ok(Nv12 { width, height, stride, rows, data })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs Windows' decoders (H.265 needs HEVC Video Extensions), so run it by
+    /// hand: cargo test -- --ignored decoders_start
+    #[test]
+    #[ignore]
+    fn decoders_start() {
+        for codec in [Codec::H264, Codec::H265] {
+            if let Err(e) = MfDecoder::new(codec) {
+                panic!("{codec:?}: {e}");
+            }
         }
     }
 }
