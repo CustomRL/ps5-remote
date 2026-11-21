@@ -31,15 +31,12 @@ project must be AGPL-3.0 too if it is ever shared.
   Vectors come from chiaki-ng's tests and from compiling chiaki-ng's C with gcc.
 - H.265 1080p, all on the GPU: ~30 Mbit/s, 0.4 ms decode + 0.4 ms draw of CPU time
   per frame, every frame decoded and drawn, 0 lost, 0 errors, 0 skipped, 0 behind.
-- H.264 via Media Foundation: 61 s at ~26 Mbit/s, 0 loss, clean DISCONNECT.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
 
 ## Known issues and shortcuts
-- Killing the process (not Ctrl+C or closing the window) skips DISCONNECT;
-  the PS5 then refuses new sessions for about a minute (reset, or 403 80108b10).
+- Killing the process (not Ctrl+C/closing the window) skips DISCONNECT; the PS5 then refuses sessions for ~1 min.
 - The ctrl connection needs about 100 ms of pause after the session request.
-- Burst loss on the dev PC came from the Intel I219-V settings: Receive Buffers
-  256 -> 2048 and Energy Efficient Ethernet off fixed it (set by the developer).
+- Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
 - The stream socket waits with WSAPoll; per-call SO_RCVTIMEO died with os error 997.
 - The HEVC decoder needs a frame size on its input type (1920x1080 is set).
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
@@ -47,7 +44,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
 - Not built: Bluetooth, touchpad touches, rumble, triggers, microphone, HDR.
 - Audio: first two channels of the default device only, 48 kHz or no sound.
-- k256 0.14's default features crash rustc 1.99; LNK4255 from openh264-sys2 is harmless.
+- k256 0.14's default features crash rustc 1.99.
 - chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"` on Windows.
 
 ## Next
