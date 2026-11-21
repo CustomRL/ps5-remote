@@ -11,8 +11,8 @@ project must be AGPL-3.0 too if it is ever shared.
    H.265 when Windows has a working HEVC decoder (else H.264), delay capped.
    All video work on the GPU: Media Foundation decodes into D3D11 textures, the
    D3D11 video processor converts colour and scales, a flip-model swap chain
-   presents into a plain Win32 window. **Live stats verified; picture not yet
-   checked by the developer after the GPU rewrite.**
+   presents into a plain Win32 window. The developer confirmed it looks and feels
+   much better (sharper, less lag).
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. Not started (needs the controller paired to the PC).
 11. Rumble and adaptive triggers. Started: chiaki-ng's message formats read.
@@ -47,7 +47,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"` on Windows.
 
 ## Next
-- Developer judges H.265 quality and tests wake from rest mode.
+- Developer tests wake from rest mode.
 - Phase 11 (rumble, triggers over USB), then phase 10 (Bluetooth).
 
 ## Commands
