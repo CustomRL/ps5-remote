@@ -45,11 +45,11 @@ pub fn request_session(ps5: IpAddr, creds: &Credentials) -> Result<[u8; 16], Box
     let len = creds.regist_key.iter().position(|&b| b == 0).unwrap_or(16);
     let key_hex: String = creds.regist_key[..len].iter().map(|b| format!("{b:02x}")).collect();
     let mut tcp = connect(ps5)?;
-    write!(
-        tcp,
+    let request = format!(
         "GET /sie/ps5/rp/sess/init HTTP/1.1\r\nHost: {ps5}:{PORT}\r\nUser-Agent: remoteplay Windows\r\n\
          Connection: close\r\nContent-Length: 0\r\nRP-Registkey: {key_hex}\r\nRp-Version: 1.0\r\n\r\n"
-    )?;
+    );
+    tcp.write_all(request.as_bytes())?; // one write, like chiaki: see Ctrl::open
     let ((code, headers), _) = http::read_head(&mut tcp)?;
     let reason = headers.get("RP-Application-Reason").map_or("none", String::as_str);
     match headers.get("RP-Nonce") {
@@ -93,19 +93,19 @@ impl Ctrl {
         let os_type = ctrl.encrypt_b64(b"Win10.0.0\0");
         let bitrate = ctrl.encrypt_b64(&[0; 4]);
         let streaming_type = ctrl.encrypt_b64(&1u32.to_le_bytes()); // 1 = H.264
-        write!(
-            ctrl.tcp,
+        let request = format!(
             "GET /sie/ps5/rp/sess/ctrl HTTP/1.1\r\nHost: {ps5}:{PORT}\r\nUser-Agent: remoteplay Windows\r\n\
              Connection: keep-alive\r\nContent-Length: 0\r\nRP-Auth: {auth}\r\nRP-Version: 1.0\r\n\
              RP-Did: {did}\r\nRP-ControllerType: 3\r\nRP-ClientType: 11\r\nRP-OSType: {os_type}\r\n\
              RP-ConPath: 1\r\nRP-PadProcNo: 3\r\nRP-StartBitrate: {bitrate}\r\n\
              RP-StreamingType: {streaming_type}\r\n\r\n"
-        )?;
+        );
+        // A single write, as chiaki does. write!() straight to the socket sends
+        // each piece separately, so the request can arrive in fragments.
+        ctrl.tcp.write_all(request.as_bytes())?;
 
-        // Seen on 2026-11-21: right after an earlier session ends, the PS5 accepts
-        // the session request but resets this connection.
         let ((code, headers), rest) = http::read_head(&mut ctrl.tcp).map_err(|e| {
-            format!("PS5 dropped the control connection ({e}). It is probably still closing an earlier session: wait a minute and retry.")
+            format!("PS5 dropped the control connection ({e}). If an earlier session just ended, wait a minute and retry.")
         })?;
         if code != 200 {
             return Err(format!("PS5 refused the control connection: HTTP {code}").into());
