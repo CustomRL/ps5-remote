@@ -44,8 +44,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
 - Not built: Bluetooth, touchpad touches, lightbar/player LEDs, microphone, HDR.
 - Audio: first two channels of the default device only, 48 kHz or no sound.
-- k256 0.14's default features crash rustc 1.99.
-- chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"` on Windows.
+- k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
 ## Next
 - Developer tests wake from rest mode, and trigger resistance in a game.
