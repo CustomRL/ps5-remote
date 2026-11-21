@@ -15,9 +15,10 @@ project must be AGPL-3.0 too if it is ever shared.
    much better (sharper, less lag).
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. Not started (needs the controller paired to the PC).
-11. Haptics, rumble and adaptive triggers. **Code done; smoke-tested (device opens,
-    session clean); not yet felt in a game.** Haptics play on the DualSense's own
-    actuators over USB (its sound device, channels 3-4), else as rumble.
+11. Haptics, rumble and adaptive triggers. **Haptics verified: the developer felt
+    them** (~100 packets/s, on the DualSense's actuators via its sound device,
+    channels 3-4; else as rumble). Triggers unverified: a 2 min game session
+    sent only 1 trigger command.
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -47,7 +48,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"` on Windows.
 
 ## Next
-- Developer tests wake from rest mode, and feels haptics/triggers in a game (Astro's Playroom).
+- Developer tests wake from rest mode, and trigger resistance in a game.
 - Then phase 10 (Bluetooth).
 
 ## Commands
