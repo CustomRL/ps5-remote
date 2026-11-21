@@ -1,5 +1,4 @@
 mod audio;
-mod color;
 mod credentials;
 mod discovery;
 mod dualsense;
@@ -12,11 +11,13 @@ mod mfdecode;
 mod play;
 mod protobuf;
 mod regist;
+mod render;
 mod rpcrypt;
 mod session;
 mod stream;
 mod takion;
 mod video;
+mod window;
 
 use std::error::Error;
 use std::net::IpAddr;

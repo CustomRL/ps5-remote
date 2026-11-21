@@ -10,16 +10,13 @@ base64 = "0.23.1"
 cfb-mode = "0.9.1"
 cpal = "0.18.2"
 ctrlc = "3.5.3"
-fast_image_resize = "6.2.0"
 getrandom = "0.4.3"
 hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
 hmac = "0.13.0"
 k256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdh"] }
-minifb = "0.29.0"
-openh264 = "0.9.10"
 opus = "0.4.0"
 sha2 = "0.11.1"
-windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common"] }
+windows = { version = "0.62.2", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Dxgi", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_UI_HiDpi"] }
 
 # Video decoding, decryption and pixel conversion run 60 times a second; an
