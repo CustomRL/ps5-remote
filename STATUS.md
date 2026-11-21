@@ -41,14 +41,14 @@ project must be AGPL-3.0 too if it is ever shared.
 - The ctrl connection needs about 100 ms of pause after the session request.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
-- `src/color.rs` (old CPU colour conversion) is unused and awaiting the developer's OK to delete.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
 - Not built: touchpad touches, lightbar/player LEDs, microphone, HDR.
 - Audio: first two channels of the default device only, 48 kHz or no sound.
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
 ## Next
-- Developer tests: wake from rest mode, trigger resistance, and the DualSense over Bluetooth.
+- All planned phases are built. Untested by the developer's choice: wake from rest
+  mode (7), trigger resistance (11), Bluetooth (10). Test those first if they misbehave.
 
 ## Commands
 ```
