@@ -1,10 +1,11 @@
 //! A play session: session request, ctrl connection and stream, then four threads.
 //! - main: the window, showing decoded pictures;
-//! - network: the stream (heartbeats, controller input, video assembly);
+//! - network: the stream (heartbeats, controller input, video assembly, audio decoding);
 //! - DualSense reader;
 //! - H.264 decoder.
 //! Closing the window or pressing Ctrl+C ends the session with DISCONNECT.
 
+use crate::audio::{self, Audio};
 use crate::credentials;
 use crate::dualsense;
 use crate::feedback::{self, ControllerState};
@@ -74,6 +75,26 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
 
     let mut stream = Stream::start(ps5, &RpCrypt::for_auth(&nonce, &creds.morning), &session_id)?;
     println!("Step 3 OK: stream connected (Takion handshake, key exchange, stream info).");
+
+    // Audio is optional: the session still runs without an output device.
+    // The output stream lives here, on the main thread, until the session ends.
+    let _audio_output = match stream.audio_header {
+        Some(header) => match audio::start_output(header) {
+            Ok((output, buffer)) => {
+                stream.audio = Some(Audio::new(header, buffer)?);
+                println!("Audio: {} channels at {} Hz.", header.channels, header.rate);
+                Some(output)
+            }
+            Err(e) => {
+                eprintln!("No audio: {e}");
+                None
+            }
+        },
+        None => {
+            eprintln!("No audio: the PS5 sent no audio header.");
+            None
+        }
+    };
     let pad = controller_thread()?;
     println!("Step 4: DualSense found. Close the window or press Ctrl+C to end the session.");
 
@@ -144,13 +165,17 @@ fn network_loop(
             }
         }
         if last_report.elapsed() >= Duration::from_secs(10) {
+            let (audio_frames, concealed) = stream.audio.as_ref().map_or((0, 0), |a| (a.frames, a.concealed));
             println!(
-                "  {:>4.0}s  video: {} frames, {} lost, {} decoded, {} decode errors; {} MAC failures",
+                "  {:>4.0}s  video: {} frames, {} lost, {} decoded, {} decode errors; \
+                 audio: {} frames, {} concealed; {} MAC failures",
                 start.elapsed().as_secs_f32(),
                 stream.frames,
                 stream.frames_lost,
                 stats.decoded.load(Ordering::Relaxed),
                 stats.errors.load(Ordering::Relaxed),
+                audio_frames,
+                concealed,
                 stream.bad_macs
             );
             last_report = Instant::now();

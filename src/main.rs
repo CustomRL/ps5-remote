@@ -1,3 +1,4 @@
+mod audio;
 mod credentials;
 mod discovery;
 mod dualsense;

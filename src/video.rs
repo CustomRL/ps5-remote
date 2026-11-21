@@ -8,6 +8,9 @@ const TYPE_AUDIO: u8 = 3;
 
 pub struct AvHeader {
     pub is_video: bool,
+    /// DualSense haptics sent as audio; not for the speakers.
+    pub is_haptics: bool,
+    pub codec: u8,
     pub frame_index: u16,
     pub unit_index: u16,
     pub units_total: u16,
@@ -48,6 +51,8 @@ pub fn parse_av(packet: &[u8]) -> Option<AvHeader> {
     }
     Some(AvHeader {
         is_video,
+        is_haptics: !is_video && packet[offset - 1] == 2,
+        codec: av[8],
         frame_index: u16::from_be_bytes([av[2], av[3]]),
         unit_index: unit_index as u16,
         units_total: units_total as u16,
@@ -59,7 +64,7 @@ pub fn parse_av(packet: &[u8]) -> Option<AvHeader> {
 }
 
 /// a < b for 16-bit sequence numbers that wrap around.
-fn seq_lt(a: u16, b: u16) -> bool {
+pub fn seq_lt(a: u16, b: u16) -> bool {
     (b.wrapping_sub(a) as i16) > 0
 }
 
@@ -122,7 +127,18 @@ mod tests {
     use super::*;
 
     fn header(frame_index: u16, unit_index: u16, units_total: u16, units_fec: u16) -> AvHeader {
-        AvHeader { is_video: true, frame_index, unit_index, units_total, units_fec, key_pos: 0, adaptive_stream_index: 0, data_offset: 0 }
+        AvHeader {
+            is_video: true,
+            is_haptics: false,
+            codec: 0,
+            frame_index,
+            unit_index,
+            units_total,
+            units_fec,
+            key_pos: 0,
+            adaptive_stream_index: 0,
+            data_offset: 0,
+        }
     }
 
     #[test]

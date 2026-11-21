@@ -8,6 +8,7 @@ aes = "0.9.4"
 aes-gcm = "0.11.1"
 base64 = "0.23.1"
 cfb-mode = "0.9.1"
+cpal = "0.18.2"
 ctrlc = "3.5.3"
 getrandom = "0.4.3"
 hidapi = { version = "2.6.7", default-features = false, features = ["windows-native"] }
@@ -15,6 +16,7 @@ hmac = "0.13.0"
 k256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "ecdh"] }
 minifb = "0.29.0"
 openh264 = "0.9.10"
+opus = "0.4.0"
 sha2 = "0.11.1"
 
 # Video decoding, decryption and pixel conversion run 60 times a second; an

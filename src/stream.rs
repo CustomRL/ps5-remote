@@ -4,6 +4,7 @@
 //! PS5 streams video and audio. We send a heartbeat every second and end with
 //! DISCONNECT, which is what lets the PS5 close the session at once.
 
+use crate::audio::{self, Audio};
 use crate::ecdh::Ecdh;
 use crate::feedback::{ControllerState, Feedback, Out};
 use crate::gkcrypt::GkCrypt;
@@ -55,6 +56,10 @@ pub struct Stream {
     last_idr_request: Option<Instant>,
     /// Finished H.264 frames go here.
     pub video_out: Option<Sender<Vec<u8>>>,
+    /// From STREAMINFO; None if it was missing or unreadable.
+    pub audio_header: Option<audio::Header>,
+    /// Plays audio packets when set.
+    pub audio: Option<Audio>,
     pub frames: u64,
     pub frames_lost: u64,
 }
@@ -104,6 +109,8 @@ impl Stream {
             header_sent_for: None,
             last_idr_request: None,
             video_out: None,
+            audio_header: None,
+            audio: None,
             frames: 0,
             frames_lost: 0,
         };
@@ -144,6 +151,9 @@ impl Stream {
             }
         };
         s.video_headers = video_headers(&streaminfo);
+        s.audio_header = pb::parse(&streaminfo)
+            .and_then(|f| pb::get_bytes(&f, 15).and_then(pb::parse))
+            .and_then(|info| pb::get_bytes(&info, 2).and_then(audio::parse_header));
         if s.video_headers.is_empty() {
             return Err("STREAMINFO had no video header".into());
         }
@@ -250,14 +260,17 @@ impl Stream {
         Ok(None)
     }
 
-    /// Decrypts a video unit and feeds it to frame assembly. Audio is phase 6.
+    /// Decrypts an AV packet's data; audio goes to playback, video to frame assembly.
     fn handle_av(&mut self, packet: &[u8]) -> Result<(), Box<dyn Error>> {
         let (Some(h), Some(crypt)) = (video::parse_av(packet), &self.takion.crypt_remote) else { return Ok(()) };
-        if !h.is_video {
-            return Ok(());
-        }
         let mut data = packet[h.data_offset..].to_vec();
         crypt.decrypt(h.key_pos as u64 + 16, &mut data);
+        if !h.is_video {
+            if let Some(audio) = &mut self.audio {
+                audio.push(&h, &data);
+            }
+            return Ok(());
+        }
         for done in self.video.push(&h, data) {
             match done {
                 Assembled::Frame(mut frame) => {
