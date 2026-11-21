@@ -19,7 +19,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => list(),
-        ["pair", pin, account_id] => pair(pin, account_id),
+        // The PS5 shows the PIN as "1234 5678", so it may arrive as two arguments.
+        ["pair", pin @ .., account_id] => match parse_pin(pin) {
+            Some(pin) => pair(pin, account_id),
+            None => Err("PIN must be the 8 digits shown on the PS5's Link Device screen".into()),
+        },
         _ => Err(USAGE.into()),
     };
     match result {
@@ -51,10 +55,12 @@ fn list() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn pair(pin: &str, account_id: &str) -> Result<(), Box<dyn Error>> {
-    if pin.len() != 8 || !pin.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("PIN must be the 8 digits shown on the PS5's Link Device screen".into());
-    }
+fn parse_pin(parts: &[&str]) -> Option<u32> {
+    let pin = parts.concat().replace(' ', "");
+    (pin.len() == 8 && pin.bytes().all(|b| b.is_ascii_digit())).then(|| pin.parse().ok())?
+}
+
+fn pair(pin: u32, account_id: &str) -> Result<(), Box<dyn Error>> {
     let is_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
     if account_id.len() != 12 || !account_id.ends_with('=') || !account_id.bytes().take(11).all(is_b64) {
         return Err("ACCOUNT_ID must be the 12-character base64 ID ending in '='".into());
@@ -64,7 +70,7 @@ fn pair(pin: &str, account_id: &str) -> Result<(), Box<dyn Error>> {
         .find(|h| h.header("host-type") == "PS5")
         .ok_or("No PS5 found on the network")?;
 
-    let fields = regist::pair(ps5.addr.ip(), pin.parse()?, account_id)?;
+    let fields = regist::pair(ps5.addr.ip(), pin, account_id)?;
 
     // Secrets: written outside the repo and never printed.
     let dir = PathBuf::from(std::env::var("APPDATA")?).join("ps5-remote");
@@ -81,4 +87,19 @@ fn pair(pin: &str, account_id: &str) -> Result<(), Box<dyn Error>> {
         path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_accepts_the_ps5_display_format() {
+        assert_eq!(parse_pin(&["1234", "5678"]), Some(12345678));
+        assert_eq!(parse_pin(&["1234 5678"]), Some(12345678));
+        assert_eq!(parse_pin(&["01234567"]), Some(1234567));
+        assert_eq!(parse_pin(&["1234"]), None);
+        assert_eq!(parse_pin(&["1234567a"]), None);
+        assert_eq!(parse_pin(&[]), None);
+    }
 }
