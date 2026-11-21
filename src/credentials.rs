@@ -18,6 +18,19 @@ pub struct Credentials {
     pub morning: [u8; 16],
 }
 
+impl Credentials {
+    /// The number a WAKEUP packet carries. The regist key's bytes are themselves
+    /// hex text (up to 8 characters); chiaki's GUI reads them as a hex number.
+    pub fn wake_credential(&self) -> Option<u64> {
+        let len = self.regist_key.iter().position(|&b| b == 0).unwrap_or(16);
+        let text = std::str::from_utf8(&self.regist_key[..len]).ok()?;
+        if text.is_empty() || text.len() > 8 {
+            return None;
+        }
+        u64::from_str_radix(text, 16).ok()
+    }
+}
+
 fn path() -> Result<PathBuf, Box<dyn Error>> {
     Ok(PathBuf::from(env::var("APPDATA")?).join("ps5-remote").join("ps5.txt"))
 }
@@ -48,6 +61,21 @@ pub fn load() -> Result<Credentials, Box<dyn Error>> {
     regist_key[..key.len()].copy_from_slice(&key);
     let morning = hex(get("RP-Key")?)?.try_into().map_err(|_| "RP-Key must be 16 bytes. Pair again.")?;
     Ok(Credentials { regist_key, morning })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_credential_reads_the_key_as_hex_text() {
+        let mut regist_key = [0u8; 16];
+        regist_key[..8].copy_from_slice(b"0a1b2c3d");
+        let c = Credentials { regist_key, morning: [0; 16] };
+        assert_eq!(c.wake_credential(), Some(0x0a1b2c3d));
+        regist_key[..8].copy_from_slice(b"0a1b2c3z");
+        assert_eq!(Credentials { regist_key, morning: [0; 16] }.wake_credential(), None);
+    }
 }
 
 fn hex(s: &str) -> Result<Vec<u8>, Box<dyn Error>> {

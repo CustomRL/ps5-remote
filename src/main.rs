@@ -37,9 +37,9 @@ fn main() -> ExitCode {
             Some(pin) => pair(pin, account_id),
             None => Err("PIN must be the 8 digits shown on the PS5's Link Device screen".into()),
         },
-        ["connect"] => find_ps5().and_then(|ps5| play::run(ps5, 600)),
+        ["connect"] => awake_ps5().and_then(|ps5| play::run(ps5, 600)),
         ["connect", secs] => match secs.parse() {
-            Ok(secs) if secs <= 600 => find_ps5().and_then(|ps5| play::run(ps5, secs)),
+            Ok(secs) if secs <= 600 => awake_ps5().and_then(|ps5| play::run(ps5, secs)),
             _ => Err("connect takes a number of seconds, at most 600".into()),
         },
         _ => Err(USAGE.into()),
@@ -93,16 +93,47 @@ fn pair(pin: u32, account_id: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Address of the first awake PS5 on the network.
-fn find_ps5() -> Result<IpAddr, Box<dyn Error>> {
-    let ps5 = discovery::search(Duration::from_secs(2))?
+fn search_ps5() -> Result<discovery::Host, Box<dyn Error>> {
+    Ok(discovery::search(Duration::from_secs(2))?
         .into_iter()
         .find(|h| h.header("host-type") == "PS5")
-        .ok_or("No PS5 found on the network")?;
+        .ok_or("No PS5 found on the network. In rest mode it only answers if Settings > System > \
+                Power Saving > Features Available in Rest Mode > Stay Connected to the Internet is on.")?)
+}
+
+/// Address of the first awake PS5 on the network.
+fn find_ps5() -> Result<IpAddr, Box<dyn Error>> {
+    let ps5 = search_ps5()?;
     if ps5.state != discovery::State::Ready {
-        return Err("The PS5 is in rest mode. Turn it on first (waking it is not built yet).".into());
+        return Err("The PS5 is in rest mode. Turn it on first.".into());
     }
     Ok(ps5.addr.ip())
+}
+
+/// Like find_ps5, but wakes a PS5 in rest mode and waits up to a minute for it.
+fn awake_ps5() -> Result<IpAddr, Box<dyn Error>> {
+    let ps5 = search_ps5()?;
+    if ps5.state == discovery::State::Ready {
+        return Ok(ps5.addr.ip());
+    }
+    let credential = credentials::load()?.wake_credential().ok_or("The saved regist key can't be used to wake the PS5.")?;
+    println!("The PS5 is in rest mode. Waking it...");
+    let start = std::time::Instant::now();
+    let mut last_wake = None::<std::time::Instant>;
+    while start.elapsed() < Duration::from_secs(60) {
+        // Resend now and then in case a packet got lost.
+        if last_wake.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            discovery::wake(ps5.addr.ip(), credential)?;
+            last_wake = Some(std::time::Instant::now());
+        }
+        if let Ok(host) = search_ps5() {
+            if host.state == discovery::State::Ready {
+                println!("Awake after {:.0} s.", start.elapsed().as_secs_f32());
+                return Ok(host.addr.ip());
+            }
+        }
+    }
+    Err("The PS5 did not wake up within 60 s.".into())
 }
 
 #[cfg(test)]

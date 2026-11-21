@@ -5,7 +5,7 @@
 use crate::http;
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 const PS5_PORT: u16 = 9302;
@@ -69,6 +69,21 @@ pub fn search(timeout: Duration) -> io::Result<Vec<Host>> {
         }
     }
     Ok(hosts)
+}
+
+/// Asks a PS5 in rest mode to turn on. chiaki sends this from a local port in
+/// 9303..=9319 when it can, so we do too.
+pub fn wake(ps5: IpAddr, credential: u64) -> io::Result<()> {
+    let local = (9303..=9319).find_map(|port| UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)).ok());
+    let sock = match local {
+        Some(s) => s,
+        None => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?,
+    };
+    let msg = format!(
+        "WAKEUP * HTTP/1.1\nclient-type:vr\nauth-type:R\nmodel:w\napp-type:r\nuser-credential:{credential}\n\
+         device-discovery-protocol-version:{PROTOCOL_VERSION}\n"
+    );
+    sock.send_to(msg.as_bytes(), (ps5, PS5_PORT)).map(|_| ())
 }
 
 #[cfg(test)]
