@@ -1,19 +1,40 @@
 mod discovery;
+mod http;
+mod regist;
+mod rpcrypt;
 
+use std::error::Error;
+use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+const USAGE: &str = "usage:
+  ps5-remote                          find PS5 consoles on the network
+  ps5-remote pair <PIN> <ACCOUNT_ID>  pair with the PS5
+      PIN         8 digits from PS5 Settings > System > Remote Play > Link Device
+      ACCOUNT_ID  base64 PSN account ID (12 characters, ends in '=')";
+
 fn main() -> ExitCode {
-    let hosts = match discovery::search(Duration::from_secs(2)) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("discovery failed: {e}");
-            return ExitCode::FAILURE;
-        }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        [] => list(),
+        ["pair", pin, account_id] => pair(pin, account_id),
+        _ => Err(USAGE.into()),
     };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn list() -> Result<(), Box<dyn Error>> {
+    let hosts = discovery::search(Duration::from_secs(2))?;
     if hosts.is_empty() {
-        eprintln!("No PS5 answered. Is it on (or in rest mode) and on the same network as this PC?");
-        return ExitCode::FAILURE;
+        return Err("No PS5 answered. Is it on (or in rest mode) and on the same network as this PC?".into());
     }
     for h in &hosts {
         println!(
@@ -27,5 +48,37 @@ fn main() -> ExitCode {
             h.header("running-app-name"),
         );
     }
-    ExitCode::SUCCESS
+    Ok(())
+}
+
+fn pair(pin: &str, account_id: &str) -> Result<(), Box<dyn Error>> {
+    if pin.len() != 8 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("PIN must be the 8 digits shown on the PS5's Link Device screen".into());
+    }
+    let is_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
+    if account_id.len() != 12 || !account_id.ends_with('=') || !account_id.bytes().take(11).all(is_b64) {
+        return Err("ACCOUNT_ID must be the 12-character base64 ID ending in '='".into());
+    }
+    let ps5 = discovery::search(Duration::from_secs(2))?
+        .into_iter()
+        .find(|h| h.header("host-type") == "PS5")
+        .ok_or("No PS5 found on the network")?;
+
+    let fields = regist::pair(ps5.addr.ip(), pin.parse()?, account_id)?;
+
+    // Secrets: written outside the repo and never printed.
+    let dir = PathBuf::from(std::env::var("APPDATA")?).join("ps5-remote");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("ps5.txt");
+    let text: String = regist::KEPT_FIELDS
+        .iter()
+        .filter_map(|k| fields.get(*k).map(|v| format!("{k}: {v}\n")))
+        .collect();
+    fs::write(&path, text)?;
+    println!(
+        "Paired with {}. Credentials saved to {}",
+        fields.get("PS5-Nickname").map_or("the PS5", String::as_str),
+        path.display()
+    );
+    Ok(())
 }

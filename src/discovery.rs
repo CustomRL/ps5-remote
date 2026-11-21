@@ -2,6 +2,7 @@
 //! collect the HTTP-style replies. Port, version string and status codes come
 //! from chiaki-ng's lib/src/discovery.c.
 
+use crate::http;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -33,17 +34,12 @@ impl Host {
 /// Parses a reply like "HTTP/1.1 200 Ok\nhost-name:PS5-000\n...".
 /// 200 means awake, 620 means rest mode.
 pub fn parse_response(text: &str) -> Option<(State, HashMap<String, String>)> {
-    let mut lines = text.lines();
-    let code: u16 = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let (code, headers) = http::parse_response(text)?;
     let state = match code {
         200 => State::Ready,
         620 => State::Standby,
         c => State::Unknown(c),
     };
-    let headers = lines
-        .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect();
     Some((state, headers))
 }
 
