@@ -48,8 +48,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
 ## Next
-- Developer tests wake from rest mode, and trigger resistance in a game.
-- Developer pairs the DualSense over Bluetooth and tests phase 10.
+- Developer tests: wake from rest mode, trigger resistance, and the DualSense over Bluetooth.
 
 ## Commands
 ```
