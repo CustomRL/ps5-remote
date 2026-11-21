@@ -67,6 +67,27 @@ fn set_receive_buffer(sock: &UdpSocket, bytes: i32) -> io::Result<()> {
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
+/// Waits until the socket has a datagram or `timeout` passes. The stream used to
+/// wait with a socket read timeout (SO_RCVTIMEO), set thousands of times a
+/// second; Microsoft documents a socket's state as indeterminate after such a
+/// timeout, and a 60 s session died with os error 997 (ERROR_IO_PENDING).
+fn wait_readable(sock: &UdpSocket, timeout: Duration) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let mut fd = WSAPOLLFD { fd: sock.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+    let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    // SAFETY: one valid WSAPOLLFD for the length of the call.
+    unsafe { WSAPoll(&mut fd, 1, ms) };
+}
+
+/// Receive errors that mean "nothing usable right now" rather than a dead stream.
+fn transient(e: &io::Error) -> bool {
+    const ERROR_IO_PENDING: i32 = 997;
+    // ConnectionReset: Windows reports an earlier send's ICMP "port unreachable" here.
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset)
+        || e.raw_os_error() == Some(ERROR_IO_PENDING)
+}
+
 /// (MAC offset, key position offset) for packet types that carry them.
 fn mac_offsets(packet_type: u8) -> Option<(usize, usize)> {
     match packet_type {
@@ -140,6 +161,9 @@ impl Takion {
         let mut cookie = t.header(0, CHUNK_COOKIE, 0, 0x20);
         cookie.extend_from_slice(&ack[0x10..0x30]);
         t.exchange(&cookie, CHUNK_COOKIE_ACK)?;
+        // From here on recv() waits with WSAPoll instead of a socket timeout; see there.
+        t.sock.set_read_timeout(None)?;
+        t.sock.set_nonblocking(true)?;
         Ok(t)
     }
 
@@ -200,6 +224,15 @@ impl Takion {
         pos
     }
 
+    /// Sends one datagram. A full send buffer just drops it, as the network would.
+    fn send_raw(&self, packet: &[u8]) -> io::Result<()> {
+        match self.sock.send(packet) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(e) => Err(io::Error::new(e.kind(), format!("stream send: {e}"))),
+        }
+    }
+
     fn send(&self, mut packet: Vec<u8>, key_pos: u64) -> io::Result<()> {
         if let Some(crypt) = &self.crypt_local {
             if let Some(mac) = packet_mac(crypt, &mut packet, key_pos) {
@@ -207,7 +240,7 @@ impl Takion {
                 packet[off..off + 4].copy_from_slice(&mac);
             }
         }
-        self.sock.send(&packet).map(|_| ())
+        self.send_raw(&packet)
     }
 
     /// A data chunk. `first` chunks carry a data-type byte (0 = protobuf);
@@ -266,7 +299,7 @@ impl Takion {
         p.extend(enc);
         let mac = crypt.gmac(key_pos, &p);
         p[8..12].copy_from_slice(&mac);
-        self.sock.send(&p).map(|_| ())
+        self.send_raw(&p)
     }
 
     /// One datagram, or None after `timeout`. Data chunks are acked here.
@@ -274,15 +307,23 @@ impl Takion {
         if let Some(t) = self.last_recv_return {
             self.longest_away = self.longest_away.max(t.elapsed());
         }
-        self.sock.set_read_timeout(Some(timeout))?;
         let mut buf = vec![0u8; 2048];
-        let result = self.sock.recv(&mut buf);
-        self.last_recv_return = Some(Instant::now());
-        let n = match result {
-            Ok(n) => n,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let mut waited = false;
+        let n = loop {
+            match self.sock.recv(&mut buf) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !waited => {
+                    wait_readable(&self.sock, timeout);
+                    waited = true;
+                }
+                Err(e) if transient(&e) => {
+                    self.last_recv_return = Some(Instant::now());
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("stream receive: {e}").into()),
+            }
         };
+        self.last_recv_return = Some(Instant::now());
         let packet = &mut buf[..n];
         if packet.is_empty() {
             return Ok(Some(Packet::Other));
