@@ -92,6 +92,13 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
         }
     });
 
+    // The decoder starts first: setting it up on the GPU takes ~0.5 s, and frames
+    // that pile up meanwhile would make it skip ahead (73 frames in one test).
+    let (frames_tx, frames_rx) = mpsc::channel();
+    let (pictures_tx, pictures_rx) = mpsc::sync_channel(2);
+    let stats = Arc::new(DecodeStats::default());
+    decoder_thread(codec, frames_rx, pictures_tx, stats.clone());
+
     let mut stream = Stream::start(ps5, &RpCrypt::for_auth(&nonce, &creds.morning), &session_id, codec)?;
     println!("Step 3 OK: stream connected (Takion handshake, key exchange, stream info).");
 
@@ -121,11 +128,7 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
     let flag = stop.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
 
-    let (frames_tx, frames_rx) = mpsc::channel();
     stream.video_out = Some(frames_tx);
-    let (pictures_tx, pictures_rx) = mpsc::sync_channel(2);
-    let stats = Arc::new(DecodeStats::default());
-    decoder_thread(codec, frames_rx, pictures_tx, stats.clone());
 
     let net = {
         let stop = stop.clone();
@@ -306,7 +309,8 @@ impl VideoDecoder {
     fn new(codec: Codec) -> Result<Self, Box<dyn Error>> {
         match MfDecoder::new(codec) {
             Ok(d) => {
-                println!("Video decoder: Windows Media Foundation ({codec:?}).");
+                let on = if d.on_gpu() { "GPU" } else { "CPU" };
+                println!("Video decoder: Windows Media Foundation ({codec:?}, on the {on}).");
                 Ok(VideoDecoder::MediaFoundation(d))
             }
             Err(e) if codec == Codec::H264 => {
