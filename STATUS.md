@@ -14,7 +14,8 @@ project must be AGPL-3.0 too if it is ever shared.
    presents into a plain Win32 window. The developer confirmed it looks and feels
    much better (sharper, less lag).
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
-10. DualSense over Bluetooth. Not started (needs the controller paired to the PC).
+10. DualSense over Bluetooth. **Code done (report 0x31, CRC-32 output); USB
+    regression-checked; not yet tried over Bluetooth.**
 11. Haptics, rumble and adaptive triggers. **Haptics verified: the developer felt
     them** (~100 packets/s, on the DualSense's actuators via its sound device,
     channels 3-4; else as rumble). Triggers unverified: a 2 min game session
@@ -30,7 +31,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - `audio.rs` Opus to cpal; `play.rs` the session runner (window, network, DualSense, video threads).
 
 ## Verified (2026-11-21, real PS5 unless noted)
-- 33 unit tests (+1 ignored, needs the GPU: `cargo test -- --ignored decoders_start`); vectors from chiaki-ng.
+- 35 unit tests (+1 ignored, needs the GPU: `cargo test -- --ignored decoders_start`); vectors from chiaki-ng.
 - H.265 1080p, all on the GPU: ~30 Mbit/s, 0.4 ms decode + 0.4 ms draw of CPU time
   per frame, every frame decoded and drawn, 0 lost, 0 errors, 0 skipped, 0 behind.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
@@ -42,13 +43,13 @@ project must be AGPL-3.0 too if it is ever shared.
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
 - `src/color.rs` (old CPU colour conversion) is unused and awaiting the developer's OK to delete.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
-- Not built: Bluetooth, touchpad touches, lightbar/player LEDs, microphone, HDR.
+- Not built: touchpad touches, lightbar/player LEDs, microphone, HDR.
 - Audio: first two channels of the default device only, 48 kHz or no sound.
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
 ## Next
 - Developer tests wake from rest mode, and trigger resistance in a game.
-- Then phase 10 (Bluetooth).
+- Developer pairs the DualSense over Bluetooth and tests phase 10.
 
 ## Commands
 ```

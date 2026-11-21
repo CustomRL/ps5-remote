@@ -242,20 +242,29 @@ fn controller_thread(commands: Receiver<dualsense::Output>) -> Result<Receiver<C
     let device = dualsense::open()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 78];
         let mut last = None;
+        // Which form output reports take depends on how the controller is connected.
+        let (mut bluetooth, mut seq) = (false, 0u8);
+        let mut send = |out: &dualsense::Output, bluetooth: bool| {
+            let usb = dualsense::output_report(out);
+            let _ = if bluetooth {
+                seq = seq.wrapping_add(1);
+                device.write(&dualsense::bluetooth_report(&usb, seq))
+            } else {
+                device.write(&usb)
+            };
+        };
         loop {
             // Commands go out between reads; the DualSense reports every few
             // milliseconds, so none waits longer than that.
             loop {
                 match commands.try_recv() {
-                    Ok(out) => {
-                        let _ = device.write(&dualsense::output_report(&out));
-                    }
+                    Ok(out) => send(&out, bluetooth),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         for out in &dualsense::RESET {
-                            let _ = device.write(&dualsense::output_report(out));
+                            send(out, bluetooth);
                         }
                         return;
                     }
@@ -265,6 +274,7 @@ fn controller_thread(commands: Receiver<dualsense::Output>) -> Result<Receiver<C
                 Ok(n) => n,
                 Err(e) => return eprintln!("DualSense read failed: {e}"),
             };
+            bluetooth |= dualsense::is_bluetooth_report(&buf[..n]);
             let Some(state) = dualsense::parse(&buf[..n]) else { continue };
             if last != Some(state) {
                 last = Some(state);
