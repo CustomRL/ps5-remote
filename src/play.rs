@@ -223,6 +223,9 @@ fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stat
             match decoder.decode(&frame) {
                 Ok(Some(yuv)) => {
                     let (width, height) = yuv.dimensions();
+                    if stats.decoded.load(Ordering::Relaxed) == 0 {
+                        println!("Video: {width}x{height}.");
+                    }
                     rgba.resize(width * height * 4, 0);
                     yuv.write_rgba8(&mut rgba);
                     let pixels = rgba.chunks_exact(4).map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]])).collect();
