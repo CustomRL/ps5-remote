@@ -7,9 +7,9 @@ project must be AGPL-3.0 too if it is ever shared.
 ## Phases
 1-6. Discovery, pairing, session, DualSense input, video, audio. **Done, verified.**
 7. Wake from rest mode (`connect` does it). **Code done; not yet tested in rest mode.**
-8. Picture quality and latency. **Done, verified:** 1080p60, 40 Mbit/s target,
-   H.265 when Windows has a working HEVC decoder (else H.264), Windows Media
-   Foundation decoding, smooth colour, DPI-aware 1:1 window, delay capped.
+8. Picture quality and latency. **Done, verified:** 1080p60, 60 Mbit/s target,
+   H.265 when Windows has a working HEVC decoder (else H.264), GPU decoding via
+   Media Foundation + D3D11 (CPU fallback), smooth colour, DPI-aware 1:1 window, delay capped.
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. Not started (needs the controller paired to the PC).
 11. Rumble and adaptive triggers. Started: chiaki-ng's message formats read.
@@ -25,7 +25,8 @@ project must be AGPL-3.0 too if it is ever shared.
 ## Verified (2026-11-21, real PS5 unless noted)
 - 32 unit tests (+1 ignored that needs Windows' decoders: `cargo test -- --ignored decoders_start`).
   Vectors come from chiaki-ng's tests and from compiling chiaki-ng's C with gcc.
-- H.265 at 1080p: ~21 Mbit/s, every frame decoded, 0 lost, 0 errors, 0 skipped, ~2 frames behind.
+- H.265 at 1080p on the GPU: ~26 Mbit/s, decode 3.9 ms + colour 4.4 ms per frame,
+  every frame decoded, 0 lost, 0 errors, 0 skipped, 0-1 frames behind.
 - H.264 via Media Foundation: 61 s at ~26 Mbit/s, 0 loss, clean DISCONNECT.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
 
