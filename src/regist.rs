@@ -14,8 +14,6 @@ const PORT: u16 = 9295;
 const TIMEOUT: Duration = Duration::from_secs(5);
 // Fixed string chiaki-ng sends for every client.
 const CLIENT_TYPE: &str = "dabfa2ec873de5839bee8d3f4c0239c4282c07c25c6077a2931afcf0adc0d34f";
-/// Response fields that later phases need. Everything else (e.g. Wi-Fi AP keys) is dropped.
-pub const KEPT_FIELDS: [&str; 5] = ["PS5-Nickname", "PS5-Mac", "PS5-RegistKey", "RP-Key", "RP-KeyType"];
 
 /// Pairs with the PS5 at `ps5` and returns the credentials it hands out.
 pub fn pair(ps5: IpAddr, pin: u32, account_id: &str) -> Result<HashMap<String, String>, Box<dyn Error>> {
@@ -58,7 +56,7 @@ pub fn pair(ps5: IpAddr, pin: u32, account_id: &str) -> Result<HashMap<String, S
             return Err(format!("PS5 sent an invalid {key}").into());
         }
     }
-    Ok(fields.into_iter().filter(|(k, _)| KEPT_FIELDS.contains(&k.as_str())).collect())
+    Ok(fields)
 }
 
 /// UDP "SRC3" -> "RES3" handshake that tells the PS5 a pairing request is coming.
@@ -103,32 +101,21 @@ fn request_payload(ambassador: [u8; 16], pin: u32, account_id: &str) -> (RpCrypt
 
 /// Reads an HTTP response and returns (status, headers, body of Content-Length bytes).
 fn read_response(tcp: &mut TcpStream) -> Result<(u16, HashMap<String, String>, Vec<u8>), Box<dyn Error>> {
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 1500];
-    let header_end = loop {
-        if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-            break i + 4;
-        }
-        let n = tcp.read(&mut chunk)?;
-        if n == 0 || data.len() > 8192 {
-            return Err("PS5 closed the connection without a valid response".into());
-        }
-        data.extend_from_slice(&chunk[..n]);
-    };
-    let (code, headers) = http::parse_response(&String::from_utf8_lossy(&data[..header_end]))
-        .ok_or("PS5 sent an unreadable response")?;
+    let ((code, headers), mut body) = http::read_head(tcp)?;
     let len: usize = headers.get("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
     if len > 8192 {
         return Err("PS5 response body is too large".into());
     }
-    while data.len() < header_end + len {
+    let mut chunk = [0u8; 1500];
+    while body.len() < len {
         let n = tcp.read(&mut chunk)?;
         if n == 0 {
             return Err("PS5 closed the connection mid-response".into());
         }
-        data.extend_from_slice(&chunk[..n]);
+        body.extend_from_slice(&chunk[..n]);
     }
-    Ok((code, headers, data[header_end..header_end + len].to_vec()))
+    body.truncate(len);
+    Ok((code, headers, body))
 }
 
 #[cfg(test)]
