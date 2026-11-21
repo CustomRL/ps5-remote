@@ -1165,6 +1165,7 @@ dependencies = [
  "openh264",
  "opus",
  "sha2",
+ "windows",
  "windows-sys",
 ]
 

@@ -10,6 +10,7 @@ use crate::color;
 use crate::credentials;
 use crate::dualsense;
 use crate::feedback::{self, ControllerState};
+use crate::mfdecode::MfDecoder;
 use crate::rpcrypt::RpCrypt;
 use crate::session::{self, Ctrl};
 use crate::stream::{self, Stream};
@@ -253,9 +254,9 @@ fn is_keyframe(frame: &[u8]) -> bool {
 fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stats: Arc<DecodeStats>) {
     let colour = colour_thread(pictures, stats.clone());
     thread::spawn(move || {
-        let mut decoder = match Decoder::new() {
+        let mut decoder = match VideoDecoder::new() {
             Ok(d) => d,
-            Err(e) => return eprintln!("could not start the H.264 decoder: {e}"),
+            Err(e) => return eprintln!("could not start an H.264 decoder: {e}"),
         };
         let mut waiting_for_keyframe = false;
         // The first frame carries the SPS/PPS header, so it is never skipped.
@@ -285,11 +286,59 @@ fn decoder_thread(frames: Receiver<Vec<u8>>, pictures: SyncSender<Picture>, stat
     });
 }
 
-/// A decoded frame's planes, copied out of the decoder.
+/// A decoded frame, copied out of the decoder: one buffer holding the Y, U and
+/// V planes, each given as (offset, row stride, sample step).
 struct Yuv {
     width: usize,
     height: usize,
-    planes: [(Vec<u8>, usize); 3],
+    data: Vec<u8>,
+    planes: [(usize, usize, usize); 3],
+}
+
+/// Media Foundation when Windows has it (it always should); openh264 otherwise.
+enum VideoDecoder {
+    MediaFoundation(MfDecoder),
+    OpenH264(Decoder),
+}
+
+impl VideoDecoder {
+    fn new() -> Result<Self, Box<dyn Error>> {
+        match MfDecoder::new() {
+            Ok(d) => {
+                println!("Video decoder: Windows Media Foundation.");
+                Ok(VideoDecoder::MediaFoundation(d))
+            }
+            Err(e) => {
+                println!("Video decoder: openh264 (Media Foundation unavailable: {e}).");
+                Ok(VideoDecoder::OpenH264(Decoder::new()?))
+            }
+        }
+    }
+
+    /// The pictures one frame produced, or an error for a broken frame.
+    fn decode(&mut self, frame: &[u8]) -> Result<Vec<Yuv>, Box<dyn Error>> {
+        match self {
+            VideoDecoder::MediaFoundation(d) => Ok(d
+                .decode(frame)?
+                .into_iter()
+                .map(|p| {
+                    let uv = p.stride * p.rows; // the U/V plane follows the Y plane
+                    Yuv { width: p.width, height: p.height, data: p.data, planes: [(0, p.stride, 1), (uv, p.stride, 2), (uv + 1, p.stride, 2)] }
+                })
+                .collect()),
+            VideoDecoder::OpenH264(d) => {
+                let Some(yuv) = d.decode(frame)? else { return Ok(Vec::new()) };
+                let (width, height) = yuv.dimensions();
+                let (ys, us, vs) = yuv.strides();
+                let ch = height.div_ceil(2);
+                let mut data = yuv.y()[..ys * height].to_vec();
+                data.extend_from_slice(&yuv.u()[..us * ch]);
+                data.extend_from_slice(&yuv.v()[..vs * ch]);
+                let planes = [(0, ys, 1), (ys * height, us, 1), (ys * height + us * ch, vs, 1)];
+                Ok(vec![Yuv { width, height, data, planes }])
+            }
+        }
+    }
 }
 
 /// Converts decoded frames to pictures on its own thread, so decoding (the
@@ -301,7 +350,7 @@ fn colour_thread(pictures: SyncSender<Picture>, stats: Arc<DecodeStats>) -> Sync
     thread::spawn(move || {
         for f in rx {
             let started = Instant::now();
-            let planes = [(&f.planes[0].0[..], f.planes[0].1), (&f.planes[1].0[..], f.planes[1].1), (&f.planes[2].0[..], f.planes[2].1)];
+            let planes = f.planes.map(|(offset, stride, step)| (&f.data[offset..], stride, step));
             let pixels = color::yuv420_to_pixels(planes, (f.width, f.height));
             stats.convert_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             stats.converted.fetch_add(1, Ordering::Relaxed);
@@ -311,29 +360,21 @@ fn colour_thread(pictures: SyncSender<Picture>, stats: Arc<DecodeStats>) -> Sync
     tx
 }
 
-fn decode_one(decoder: &mut Decoder, frame: &[u8], colour: &SyncSender<Yuv>, stats: &DecodeStats) {
+fn decode_one(decoder: &mut VideoDecoder, frame: &[u8], colour: &SyncSender<Yuv>, stats: &DecodeStats) {
     let started = Instant::now();
     let decoded = decoder.decode(frame);
+    stats.decode_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     match decoded {
-        Ok(Some(yuv)) => {
-            let (width, height) = yuv.dimensions();
-            if stats.decoded.load(Ordering::Relaxed) == 0 {
-                println!("Video: {width}x{height}.");
+        Ok(pictures) => {
+            for yuv in pictures {
+                if stats.decoded.load(Ordering::Relaxed) == 0 {
+                    println!("Video: {}x{}.", yuv.width, yuv.height);
+                }
+                stats.decoded.fetch_add(1, Ordering::Relaxed);
+                let _ = colour.try_send(yuv);
             }
-            let (ys, us, vs) = yuv.strides();
-            let ch = height.div_ceil(2);
-            let planes = [
-                (yuv.y()[..ys * height].to_vec(), ys),
-                (yuv.u()[..us * ch].to_vec(), us),
-                (yuv.v()[..vs * ch].to_vec(), vs),
-            ];
-            stats.decode_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            stats.decoded.fetch_add(1, Ordering::Relaxed);
-            let _ = colour.try_send(Yuv { width, height, planes });
         }
-        Ok(None) => {}
         Err(_) => {
-            stats.decode_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             stats.errors.fetch_add(1, Ordering::Relaxed);
             // The network thread asks the PS5 for a fresh keyframe.
             stats.need_keyframe.store(true, Ordering::Relaxed);

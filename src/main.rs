@@ -8,6 +8,7 @@ mod feedback;
 mod fec;
 mod gkcrypt;
 mod http;
+mod mfdecode;
 mod play;
 mod protobuf;
 mod regist;
