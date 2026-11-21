@@ -48,7 +48,6 @@ impl GkCrypt {
     }
 
     /// `len` bytes of keystream starting at the block-aligned `key_pos`.
-    #[allow(dead_code)] // decrypting video/audio is phase 5; tested now against chiaki
     fn key_stream(&self, key_pos: u64, len: usize) -> Vec<u8> {
         let aes = Aes128::new(&self.key_base.into());
         let mut out = Vec::with_capacity(len);
@@ -62,7 +61,6 @@ impl GkCrypt {
     }
 
     /// XORs `buf` with the keystream at `key_pos`, so it also encrypts.
-    #[allow(dead_code)] // decrypting video/audio is phase 5; tested now against chiaki
     pub fn decrypt(&self, key_pos: u64, buf: &mut [u8]) {
         let pre = (key_pos % 16) as usize;
         let ks = self.key_stream(key_pos - pre as u64, pre + buf.len());

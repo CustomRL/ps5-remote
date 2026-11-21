@@ -9,7 +9,8 @@ project must be AGPL-3.0 too if it is ever shared.
 2. Pairing: link with the PIN and save the keys. **Done, verified.**
 3. Session: session request, ctrl connection, stream connection over Takion
    (ECDH, GKCrypt, clean DISCONNECT). **Done, verified.**
-4. Controller: send DualSense input to the PS5 and check it on the TV. Next.
+4. Controller: send DualSense input to the PS5. **Code done; smoke-tested.
+   Not yet confirmed that the PS5 reacts to presses (check on the TV).**
 5. Video: decrypt, reassemble and decode the stream; show it in a window.
 6. Audio.
 
@@ -19,6 +20,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - `session.rs`: session request and ctrl connection (TCP 9295).
 - `takion.rs`: Takion over UDP 9296. `stream.rs`: BIG, BANG, STREAMINFO, heartbeat, DISCONNECT.
 - `ecdh.rs`: secp256k1. `gkcrypt.rs`: keystream and GMAC. `protobuf.rs`: minimal wire format.
+- `dualsense.rs`: USB HID report 0x01 to a controller state. `feedback.rs`: states to input packets (sticks, plus a button-event history).
 
 ## Verified
 - 13 unit tests pass. Vectors come from chiaki-ng's tests (IV, pairing key,
@@ -27,14 +29,20 @@ project must be AGPL-3.0 too if it is ever shared.
 - On 2026-11-21, against the real PS5: `connect` streamed for 30 s, about
   270 video/audio packets per second with 0 MAC failures, then disconnected
   cleanly. Two back-to-back runs 5 s apart both worked.
+- Input packets match bytes from compiling chiaki-ng's feedback.c formatters.
+- `connect 20`, with Steam running: the DualSense opened over USB, the stream
+  stayed up with input packets going out (0 MAC failures), and the run ended
+  with DISCONNECT. No buttons were pressed in that run.
 
 ## Untested
 - A discovery reply from a PS5 in rest mode (620). Waking from rest mode is not built.
 
 ## Known issues and shortcuts
-- Stopping `connect` early (Ctrl+C) skips DISCONNECT. The PS5 then keeps the
-  session half-open for about a minute and refuses new ones (reset, or 403
+- Ctrl+C now sends DISCONNECT. Killing the process any other way skips it,
+  and the PS5 then refuses new sessions for about a minute (reset, or 403
   reason 80108b10).
+- Not built yet: DualSense over Bluetooth, motion sensors, touchpad touches
+  (the click works), rumble, adaptive triggers.
 - The ctrl connection needs about 100 ms of pause after the session request.
   Connecting at once was reset in 3 of 3 runs; with the pause, 3 of 3 worked.
 - `ponytail:` shortcuts: data chunks are acked unordered, congestion reports
@@ -45,14 +53,14 @@ project must be AGPL-3.0 too if it is ever shared.
   captured. Run it in a normal PowerShell window with `$env:PYTHONUTF8 = "1"`.
 
 ## Next
-- Phase 4: the CONTROLLERCONNECTION message, then feedback-state packets with
-  DualSense input. The reference is chiaki-ng `lib/src/feedback.c`,
-  `feedbacksender.c` and `controller.c`.
+- Confirm on the TV that buttons and sticks move the PS5 menu.
+- Then phase 5 (video). The reference is chiaki-ng `videoreceiver.c`,
+  `frameprocessor.c`, `fec.c` and the AV packet parsing in `takion.c`.
 
 ## Commands
 ```
 cargo test                             # unit tests
 cargo run                              # search the LAN for a PS5
 cargo run -- pair <PIN> <ACCOUNT_ID>   # pair (Link Device screen open on the PS5)
-cargo run -- connect                   # full session for 30 s
+cargo run -- connect [SECONDS]         # play with the DualSense; Ctrl+C ends (max 600 s)
 ```

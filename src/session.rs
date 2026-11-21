@@ -19,6 +19,9 @@ pub const MSG_SESSION_ID: u16 = 0x33;
 pub const MSG_HEARTBEAT_REQ: u16 = 0xfe;
 const MSG_HEARTBEAT_REP: u16 = 0x1fe;
 const MSG_MIC_TOGGLE: u16 = 0x36;
+const MSG_ENABLE_DUALSENSE: u16 = 0x13;
+/// chiaki sends this one by number, without a name.
+const MSG_DUALSENSE_CONNECT: u16 = 0x11;
 const MSG_DISPLAY_DEVICES: u16 = 0x910;
 
 fn connect(ps5: IpAddr) -> Result<TcpStream, Box<dyn Error>> {
@@ -177,7 +180,12 @@ impl Ctrl {
         match msg_type {
             MSG_HEARTBEAT_REQ => self.send(MSG_HEARTBEAT_REP, &[])?,
             MSG_SESSION_ID => {
-                // chiaki's ctrl_enable_features() without the optional DualSense/keyboard parts.
+                // chiaki's ctrl_enable_features() with DualSense on and the keyboard off.
+                self.send(MSG_ENABLE_DUALSENSE, &[0x00, 0x40, 0x00])?;
+                self.send(
+                    MSG_DUALSENSE_CONNECT,
+                    &[0xa0, 0xab, 0x51, 0xbd, 0xd1, 0x7e, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00],
+                )?;
                 self.send(MSG_MIC_TOGGLE, &[0, 1, 1, 89])?;
                 self.send(MSG_MIC_TOGGLE, &[0, 1, 1, 89])?;
                 self.send(MSG_DISPLAY_DEVICES, &[0; 4])?;

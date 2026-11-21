@@ -5,10 +5,11 @@
 //! DISCONNECT, which is what lets the PS5 close the session at once.
 
 use crate::ecdh::Ecdh;
+use crate::feedback::{ControllerState, Feedback, Out};
 use crate::gkcrypt::GkCrypt;
 use crate::protobuf::{self as pb, field_bytes, field_varint};
 use crate::rpcrypt::RpCrypt;
-use crate::takion::{Packet, Takion};
+use crate::takion::{self, Packet, Takion};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use std::error::Error;
@@ -22,6 +23,9 @@ pub const MSG_HEARTBEAT: u64 = 3;
 pub const MSG_DISCONNECT: u64 = 8;
 pub const MSG_STREAMINFO: u64 = 13;
 pub const MSG_STREAMINFOACK: u64 = 14;
+pub const MSG_CONTROLLERCONNECTION: u64 = 21;
+/// ControllerConnectionPayload.ControllerType.DUALSENSE
+const CONTROLLER_DUALSENSE: u64 = 6;
 
 /// Takion protocol version chiaki uses for a PS5.
 const CLIENT_VERSION: u64 = 12;
@@ -35,6 +39,7 @@ const LAUNCH_SPEC: &str = r#"{"sessionId":"sessionId4321","streamResolutions":[{
 
 pub struct Stream {
     takion: Takion,
+    feedback: Feedback,
     last_congestion: Instant,
     av_since_report: u16,
     pub av_packets: u64,
@@ -64,6 +69,7 @@ impl Stream {
     pub fn start(ps5: IpAddr, rpcrypt: &RpCrypt, session_id: &str) -> Result<Self, Box<dyn Error>> {
         let mut s = Stream {
             takion: Takion::connect(ps5)?,
+            feedback: Feedback::new(),
             last_congestion: Instant::now(),
             av_since_report: 0,
             av_packets: 0,
@@ -100,7 +106,31 @@ impl Stream {
             early_streaminfo = s.expect_message("STREAMINFO")?.0 == MSG_STREAMINFO;
         }
         s.takion.send_data(true, 1, 9, &message(MSG_STREAMINFOACK, None))?;
+
+        // Tell the PS5 a DualSense is plugged in (chiaki sends this right after the ack).
+        let mut controller = Vec::new();
+        field_varint(&mut controller, 2, 1); // connected
+        field_varint(&mut controller, 3, CONTROLLER_DUALSENSE);
+        s.takion.send_data(true, 1, 1, &message(MSG_CONTROLLERCONNECTION, Some((22, &controller))))?;
         Ok(s)
+    }
+
+    /// Sends whatever input packets a new controller state calls for.
+    pub fn set_controller(&mut self, state: ControllerState) -> Result<(), Box<dyn Error>> {
+        let out = self.feedback.update(state);
+        self.send_feedback(out)
+    }
+
+    fn send_feedback(&mut self, out: Vec<Out>) -> Result<(), Box<dyn Error>> {
+        for o in out {
+            match o {
+                Out::State(seq, payload) => self.takion.send_feedback(takion::TYPE_FEEDBACK_STATE, seq, 0, &payload)?,
+                Out::History(seq, count, payload) => {
+                    self.takion.send_feedback(takion::TYPE_FEEDBACK_HISTORY, seq, count.saturating_sub(1), &payload)?
+                }
+            }
+        }
+        Ok(())
     }
 
     fn send_big(&mut self, rpcrypt: &RpCrypt, session_id: &str, handshake_key: &[u8; 16], ecdh: &Ecdh) -> Result<(), Box<dyn Error>> {
@@ -151,6 +181,8 @@ impl Stream {
     pub fn next_message(&mut self, timeout: Duration) -> Result<Option<(u64, Vec<u8>)>, Box<dyn Error>> {
         let deadline = Instant::now() + timeout;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            let due = self.feedback.tick();
+            self.send_feedback(due)?;
             if self.last_congestion.elapsed() >= CONGESTION_INTERVAL {
                 // ponytail: reports no loss; chiaki counts gaps in AV sequence numbers.
                 self.takion.send_congestion(self.av_since_report, 0)?;

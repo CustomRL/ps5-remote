@@ -11,9 +11,11 @@ use std::time::Duration;
 
 pub const PORT: u16 = 9296;
 const TYPE_CONTROL: u8 = 0;
+pub const TYPE_FEEDBACK_HISTORY: u8 = 1;
 const TYPE_VIDEO: u8 = 2;
 const TYPE_AUDIO: u8 = 3;
 const TYPE_CONGESTION: u8 = 5;
+pub const TYPE_FEEDBACK_STATE: u8 = 6;
 const CHUNK_DATA: u8 = 0;
 const CHUNK_INIT: u8 = 1;
 const CHUNK_INIT_ACK: u8 = 2;
@@ -217,6 +219,28 @@ impl Takion {
         p.extend([0; 4]); // MAC
         p.extend((key_pos as u32).to_be_bytes());
         self.send(p, key_pos)
+    }
+
+    /// Controller input (chiaki's takion_send_feedback_packet): a 12-byte header
+    /// (type, u16 sequence, event count - 1, key position, MAC), then the payload
+    /// encrypted at key position + 16. Dropped until encryption is up.
+    pub fn send_feedback(&mut self, packet_type: u8, seq: u16, count_minus_one: u8, payload: &[u8]) -> io::Result<()> {
+        if self.crypt_local.is_none() {
+            return Ok(());
+        }
+        let key_pos = self.advance_key_pos(payload.len() + 16);
+        let crypt = self.crypt_local.as_ref().unwrap();
+        let mut p = vec![packet_type];
+        p.extend(seq.to_be_bytes());
+        p.push(count_minus_one);
+        p.extend((key_pos as u32).to_be_bytes());
+        p.extend([0; 4]);
+        let mut enc = payload.to_vec();
+        crypt.decrypt(key_pos + 16, &mut enc); // XOR with the keystream, so it encrypts
+        p.extend(enc);
+        let mac = crypt.gmac(key_pos, &p);
+        p[8..12].copy_from_slice(&mac);
+        self.sock.send(&p).map(|_| ())
     }
 
     /// One datagram, or None after `timeout`. Data chunks are acked here.

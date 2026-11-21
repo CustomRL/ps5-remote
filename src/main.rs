@@ -1,6 +1,8 @@
 mod credentials;
 mod discovery;
+mod dualsense;
 mod ecdh;
+mod feedback;
 mod gkcrypt;
 mod http;
 mod protobuf;
@@ -13,6 +15,8 @@ mod takion;
 use std::error::Error;
 use std::net::IpAddr;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
@@ -20,7 +24,8 @@ const USAGE: &str = "usage:
   ps5-remote pair <PIN> <ACCOUNT_ID>  pair with the PS5
       PIN         8 digits from PS5 Settings > System > Remote Play > Link Device
       ACCOUNT_ID  base64 PSN account ID (12 characters, ends in '=')
-  ps5-remote connect                  start a session and show control messages for 30 s";
+  ps5-remote connect [SECONDS]        play: send DualSense input to the PS5 until Ctrl+C
+                                      or SECONDS (default and maximum 600)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -31,7 +36,11 @@ fn main() -> ExitCode {
             Some(pin) => pair(pin, account_id),
             None => Err("PIN must be the 8 digits shown on the PS5's Link Device screen".into()),
         },
-        ["connect"] => connect(),
+        ["connect"] => connect(600),
+        ["connect", secs] => match secs.parse() {
+            Ok(secs) if secs <= 600 => connect(secs),
+            _ => Err("connect takes a number of seconds, at most 600".into()),
+        },
         _ => Err(USAGE.into()),
     };
     match result {
@@ -95,7 +104,7 @@ fn find_ps5() -> Result<IpAddr, Box<dyn Error>> {
     Ok(ps5.addr.ip())
 }
 
-fn connect() -> Result<(), Box<dyn Error>> {
+fn connect(max_secs: u64) -> Result<(), Box<dyn Error>> {
     let creds = credentials::load()?;
     let ps5 = find_ps5()?;
     let nonce = session::request_session(ps5, &creds)?;
@@ -136,16 +145,50 @@ fn connect() -> Result<(), Box<dyn Error>> {
     let mut stream = stream::Stream::start(ps5, &rpcrypt::RpCrypt::for_auth(&nonce, &creds.morning), &session_id)?;
     println!("Step 3 OK: stream connected (Takion handshake, key exchange, stream info).");
 
+    let pad = controller_thread()?;
+    println!("Step 4: DualSense found. Its input now goes to the PS5. Press Ctrl+C to end the session.");
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
+
     let start = Instant::now();
-    let mut last_report = Instant::now();
-    while start.elapsed() < Duration::from_secs(30) {
-        stream.heartbeat()?;
-        if let Some((msg_type, raw)) = stream.next_message(Duration::from_secs(1))? {
+    let (mut last_heartbeat, mut last_report) = (Instant::now(), Instant::now());
+    let mut buttons = 0;
+    let result = loop {
+        if stop.load(Ordering::Relaxed) {
+            break Ok(());
+        }
+        // Time limit, also so a forgotten session doesn't run forever.
+        if start.elapsed() > Duration::from_secs(max_secs) {
+            println!("Reached the {max_secs} s limit.");
+            break Ok(());
+        }
+        match pad.try_recv() {
+            Ok(state) => {
+                let pressed = state.buttons & !buttons;
+                buttons = state.buttons;
+                for (bit, name) in feedback::NAMES.iter().enumerate() {
+                    if pressed >> bit & 1 == 1 {
+                        println!("  pressed {name}");
+                    }
+                }
+                stream.set_controller(state)?;
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break Err("lost the DualSense".into()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if last_heartbeat.elapsed() >= Duration::from_secs(1) {
+            stream.heartbeat()?;
+            last_heartbeat = Instant::now();
+        }
+        // Short wait so controller input goes out within a couple of milliseconds.
+        if let Some((msg_type, raw)) = stream.next_message(Duration::from_millis(2))? {
             if msg_type == stream::MSG_DISCONNECT {
                 return Err(format!("PS5 ended the stream: {}", stream::disconnect_reason(&raw)).into());
             }
         }
-        if last_report.elapsed() >= Duration::from_secs(5) {
+        if last_report.elapsed() >= Duration::from_secs(10) {
             println!(
                 "  {:>4.0}s  {} video/audio packets so far, {} failed the MAC check",
                 start.elapsed().as_secs_f32(),
@@ -154,10 +197,34 @@ fn connect() -> Result<(), Box<dyn Error>> {
             );
             last_report = Instant::now();
         }
-    }
+    };
     stream.disconnect()?;
-    println!("Done after 30 s. Sent DISCONNECT.");
-    Ok(())
+    println!("Sent DISCONNECT after {:.0} s.", start.elapsed().as_secs_f32());
+    result
+}
+
+/// Reads the DualSense on its own thread and passes on each changed state.
+fn controller_thread() -> Result<mpsc::Receiver<feedback::ControllerState>, Box<dyn Error>> {
+    let device = dualsense::open()?;
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        let mut last = None;
+        loop {
+            let n = match device.read_timeout(&mut buf, 1000) {
+                Ok(n) => n,
+                Err(e) => return eprintln!("DualSense read failed: {e}"),
+            };
+            let Some(state) = dualsense::parse(&buf[..n]) else { continue };
+            if last != Some(state) {
+                last = Some(state);
+                if tx.send(state).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Ok(rx)
 }
 
 #[cfg(test)]
