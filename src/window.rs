@@ -3,11 +3,17 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
+    WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRect, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, IDC_ARROW,
-    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
-    WM_ERASEBKGND, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    AdjustWindowRect, CW_USEDEFAULT, CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_ERASEBKGND,
+    WM_SETICON, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Result, w};
 
@@ -77,6 +83,20 @@ impl Window {
         self.hwnd.0 as isize
     }
 
+    /// Shows `icon` (from icon_from_image) in the title bar and taskbar; None
+    /// puts back the default. The window owns the icon from then on.
+    pub fn set_icon(&self, icon: Option<isize>) {
+        let icon = LPARAM(icon.unwrap_or(0));
+        // SAFETY: our own window, on its own thread; the old icon is ours and no longer shown.
+        unsafe {
+            SendMessageW(self.hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(icon));
+            let old = SendMessageW(self.hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(icon));
+            if old.0 != 0 {
+                let _ = DestroyIcon(HICON(old.0 as _));
+            }
+        }
+    }
+
     pub fn set_title(&self, title: &str) {
         // SAFETY: our own window, on its own thread.
         unsafe {
@@ -98,11 +118,57 @@ impl Window {
     }
 }
 
+/// A 256x256 window icon from PNG or JPEG bytes, as a plain number so it can
+/// cross threads. Decoded and scaled by Windows Imaging Component.
+pub fn icon_from_image(image: &[u8]) -> Result<isize> {
+    const SIZE: u32 = 256;
+    // SAFETY: WIC calls on buffers that outlive them; `bgra` and `mask` are the
+    // sizes CreateIcon reads (32-bit colour, 1-bit mask with 2-byte-aligned rows).
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED); // already initialized is fine
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(image)?;
+        let frame = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, SIZE, SIZE, WICBitmapInterpolationModeFant)?;
+        let bgra_source = wic.CreateFormatConverter()?;
+        bgra_source.Initialize(
+            &scaler,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        let mut bgra = vec![0u8; (SIZE * SIZE * 4) as usize];
+        bgra_source.CopyPixels(std::ptr::null(), SIZE * 4, &mut bgra)?;
+        let mask = vec![0u8; (SIZE * SIZE / 8) as usize];
+        let icon = CreateIcon(None, SIZE as i32, SIZE as i32, 1, 32, mask.as_ptr(), bgra.as_ptr())?;
+        Ok(icon.0 as isize)
+    }
+}
+
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: our own window, destroyed on the thread that created it.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn makes_an_icon_from_a_png() {
+        // A 2x2 opaque red PNG.
+        let png = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 114,
+            182, 13, 36, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240, 31, 132, 25, 96, 12, 0, 71,
+            202, 7, 249, 103, 89, 110, 183, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        assert_ne!(super::icon_from_image(&png).unwrap(), 0);
+        assert!(super::icon_from_image(b"not an image").is_err());
     }
 }

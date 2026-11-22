@@ -17,7 +17,8 @@ use crate::rpcrypt::RpCrypt;
 use crate::session::{self, Ctrl};
 use crate::stream::{self, Stream};
 use crate::video::Codec;
-use crate::window::Window;
+use crate::psn;
+use crate::window::{self, Window};
 use std::error::Error;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -141,10 +142,11 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
         let (stop, stats) = (stop.clone(), stats.clone());
         thread::spawn(move || network_loop(stream, pad, &stop, max_secs, &stats).map_err(|e| e.to_string()))
     };
-    let titles = title_thread(ps5);
+    let games = game_thread(ps5);
     while window.pump() && !stop.load(Ordering::Relaxed) && !net.is_finished() {
-        if let Ok(title) = titles.try_recv() {
-            window.set_title(&title);
+        if let Ok(game) = games.try_recv() {
+            window.set_title(&game.title);
+            window.set_icon(game.icon);
         }
         thread::sleep(Duration::from_millis(5));
     }
@@ -240,22 +242,45 @@ fn network_loop(
     result
 }
 
-/// Window titles naming the running game, from the PS5's discovery replies
-/// (polled every 5 s). A missed reply keeps the current title.
-fn title_thread(ps5: IpAddr) -> Receiver<String> {
+/// The running game, for the window: its name and, when signed in to PSN, its
+/// key art as an icon (see window::icon_from_image).
+struct Game {
+    title: String,
+    icon: Option<isize>,
+}
+
+/// Follows the running game through the PS5's discovery replies (polled every
+/// 5 s); a missed reply changes nothing.
+fn game_thread(ps5: IpAddr) -> Receiver<Game> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let mut last = String::from("PS5 Remote");
+        let psn = match psn::Psn::sign_in() {
+            Ok(Some(psn)) => Some(psn),
+            Ok(None) => {
+                println!("Game icons: off (sign in with `ps5-remote psn-login`).");
+                None
+            }
+            Err(e) => {
+                println!("Game icons: off ({e}).");
+                None
+            }
+        };
+        let mut last_id = None;
         loop {
             let host = discovery::search(Duration::from_secs(1)).ok().and_then(|h| h.into_iter().find(|h| h.addr.ip() == ps5));
             if let Some(host) = host {
-                let title = match host.headers.get("running-app-name") {
-                    Some(game) => format!("{game} - PS5 Remote"),
-                    None => String::from("PS5 Remote"),
-                };
-                if title != last {
-                    last = title.clone();
-                    if tx.send(title).is_err() {
+                let id = host.headers.get("running-app-titleid").cloned();
+                if id != last_id {
+                    last_id = id.clone();
+                    let title = match host.headers.get("running-app-name") {
+                        Some(game) => format!("{game} - PS5 Remote"),
+                        None => String::from("PS5 Remote"),
+                    };
+                    let icon = id.zip(psn.as_ref()).and_then(|(id, psn)| {
+                        let icon = psn.game_icon(&id).and_then(|art| Ok(window::icon_from_image(&art)?));
+                        icon.map_err(|e| println!("Game icon for {id}: {e}")).ok()
+                    });
+                    if tx.send(Game { title, icon }).is_err() {
                         return;
                     }
                 }

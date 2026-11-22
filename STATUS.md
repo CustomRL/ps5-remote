@@ -18,8 +18,8 @@ project must be AGPL-3.0 too if it is ever shared.
     them** (~100 packets/s, on the DualSense's actuators via its sound device,
     channels 3-4; else as rumble). Triggers unverified: a 2 min game session
     sent only 1 trigger command.
-12. Window title names the running game (discovery's `running-app-name`, every 5 s).
-    **Code done; PS5 answers discovery mid-session; not yet seen with a game.**
+12. Window title and icon follow the running game (discovery, every 5 s; icon = PSN catalog
+    key art after `psn-login`). **Code done; unit-tested; not yet seen with a game or signed in.**
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -28,7 +28,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - `dualsense.rs` USB HID input and output reports; `feedback.rs` input packets; `haptics.rs` haptics.
 - `video.rs` AV header, frame assembly, codec; `fec.rs` Reed-Solomon.
 - `mfdecode.rs` GPU decoding; `render.rs` GPU colour/scaling/present; `window.rs` the Win32 window.
-- `audio.rs` Opus to cpal; `play.rs` the session runner (window, title, network, DualSense, video threads).
+- `psn.rs` PSN sign-in and key art via curl.exe (refresh token in `psn.txt`, secret); `audio.rs` Opus to cpal; `play.rs` the session runner (window, title, network, DualSense, video threads).
 
 ## Verified (2026-11-21, real PS5 unless noted)
 - 35 unit tests (+1 ignored, needs the GPU: `cargo test -- --ignored decoders_start`); vectors from chiaki-ng.
@@ -42,7 +42,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
-- Not built: touchpad touches, lightbar/player LEDs, microphone, HDR, game icons;
+- Not built: touchpad touches, lightbar/player LEDs, microphone, HDR;
   audio plays on the default device's first two channels, 48 kHz or no sound.
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
