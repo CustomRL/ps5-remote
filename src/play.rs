@@ -264,7 +264,7 @@ fn game_thread() -> Receiver<Game> {
                     last = playing.clone();
                     let game = match playing {
                         Some(p) => Game {
-                            title: format!("{} - PS5 Remote", p.name),
+                            title: p.name,
                             icon: p.icon_url.and_then(|url| {
                                 let icon = psn::download(&url).and_then(|image| Ok(window::icon_from_image(&image)?));
                                 icon.map_err(|e| println!("Game icon: {e}")).ok()
