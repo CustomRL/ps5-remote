@@ -18,8 +18,8 @@ project must be AGPL-3.0 too if it is ever shared.
     them** (~100 packets/s, on the DualSense's actuators via its sound device,
     channels 3-4; else as rumble). Triggers unverified: a 2 min game session
     sent only 1 trigger command.
-12. Window title and icon follow the running game (discovery, every 5 s; icon = PSN catalog
-    key art after `psn-login`). **Code done; unit-tested; not yet seen with a game or signed in.**
+12. Window title and icon follow the running game (discovery every 5 s; icon = PSN key art
+    after `psn-login`). **Lookup verified (PPSA01325 -> icon); not yet seen live with a game.**
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -42,8 +42,8 @@ project must be AGPL-3.0 too if it is ever shared.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
-- Not built: touchpad touches, lightbar/player LEDs, microphone, HDR;
-  audio plays on the default device's first two channels, 48 kHz or no sound.
+- Not built: touchpad touches, lightbar/player LEDs, microphone, HDR; audio plays
+  on the default device's first two channels, 48 kHz or no sound.
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
 ## Next
