@@ -1,8 +1,8 @@
 # ps5-remote status
 
 A PS5 Remote Play client in Rust, Windows first. Local network only for now.
-Protocol details are ported from chiaki-ng, which is AGPL-3.0-only, so this
-project must be AGPL-3.0 too if it is ever shared.
+Protocol details are ported from chiaki-ng (AGPL-3.0), so this project is
+AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 
 ## Phases
 1-6. Discovery, pairing, session, DualSense input, video, audio. **Done, verified.**
