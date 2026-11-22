@@ -173,7 +173,7 @@ fn network_loop(
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        // Time limit, also so a forgotten session doesn't run forever.
+        // Time limit for test runs (`connect SECONDS`); u64::MAX means none.
         if start.elapsed() > Duration::from_secs(max_secs) {
             println!("Reached the {max_secs} s limit.");
             break Ok(());

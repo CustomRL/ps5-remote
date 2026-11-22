@@ -32,7 +32,7 @@ const USAGE: &str = "usage:
       PIN         8 digits from PS5 Settings > System > Remote Play > Link Device
       ACCOUNT_ID  base64 PSN account ID (12 characters, ends in '=')
   ps5-remote connect [SECONDS]        play: video window plus DualSense input, until the window
-                                      closes, Ctrl+C, or SECONDS (default and maximum 600)
+                                      closes, Ctrl+C, or SECONDS (at most 600) if given
   ps5-remote psn-login                sign in to PSN for game icons, with the NPSSO on the clipboard
                                       (from https://ca.account.sony.com/api/v1/ssocookie)";
 
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
             None => Err("PIN must be the 8 digits shown on the PS5's Link Device screen".into()),
         },
         ["psn-login"] => psn::login(),
-        ["connect"] => awake_ps5().and_then(|ps5| play::run(ps5, 600)),
+        ["connect"] => awake_ps5().and_then(|ps5| play::run(ps5, u64::MAX)),
         ["connect", secs] => match secs.parse() {
             Ok(secs) if secs <= 600 => awake_ps5().and_then(|ps5| play::run(ps5, secs)),
             _ => Err("connect takes a number of seconds, at most 600".into()),

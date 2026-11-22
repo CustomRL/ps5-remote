@@ -2,6 +2,8 @@
 name = "ps5-remote"
 version = "0.1.0"
 edition = "2024"
+# `cargo run` plays; src/bin/ps5-remote-app.rs is the desktop launcher.
+default-run = "ps5-remote"
 
 [dependencies]
 aes = "0.9.4"

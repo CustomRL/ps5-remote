@@ -16,10 +16,12 @@ project must be AGPL-3.0 too if it is ever shared.
     regression-checked; not yet tried over Bluetooth.**
 11. Haptics, rumble, triggers, lights. **Haptics verified: the developer felt them** (on
     the DualSense's actuators via its sound device, channels 3-4; else as rumble).
-    Triggers unverified: 2 min of play sent 1 trigger command. Light bar + player LEDs from pad info (type 9; PS5 says
-    player 0 = centre LED). **Developer confirmed the light bar follows the game.**
+    Triggers unverified: 2 min of play sent 1 trigger command. Light bar + player LEDs
+    from pad info (type 9; PS5 says player 0 = centre LED). **Developer confirmed.**
 12. Window title and icon follow the game being played: the account's PSN presence, every
     10 s, after `psn-login` (PS5 discovery doesn't report it). **Developer confirmed title + icon.**
+13. Desktop shortcut "PS5 Remote" (launcher, no console, errors in a message box) and
+    F11 full screen. **Verified: launched via the shortcut, closed cleanly.**
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -28,32 +30,32 @@ project must be AGPL-3.0 too if it is ever shared.
 - `dualsense.rs` USB HID input and output reports; `feedback.rs` input packets; `haptics.rs` haptics.
 - `video.rs` AV header, frame assembly, codec; `fec.rs` Reed-Solomon.
 - `mfdecode.rs` GPU decoding; `render.rs` GPU colour/scaling/present; `window.rs` the Win32 window.
+- `bin/ps5-remote-app.rs` the desktop launcher: runs `connect` with no console window.
 - `psn.rs` PSN sign-in and presence via curl.exe (refresh token in `psn.txt`, secret); `audio.rs` Opus to cpal; `play.rs` the session runner (window, title, network, DualSense, video threads).
 
 ## Verified (2026-11-21, real PS5 unless noted)
-- 35 unit tests (+1 ignored, needs the GPU: `cargo test -- --ignored decoders_start`); vectors from chiaki-ng.
-- H.265 1080p, all on the GPU: ~30 Mbit/s, 0.4 ms decode + 0.4 ms draw of CPU time
-  per frame, every frame decoded and drawn, 0 lost, 0 errors, 0 skipped, 0 behind.
+- 40 unit tests (+2 ignored: `decoders_start` needs the GPU, `follows_what_is_playing` a PSN sign-in).
+- H.265 1080p all on the GPU: ~30 Mbit/s, ~0.8 ms CPU per frame, 0 lost, 0 errors, 0 skipped, 0 behind.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
 
 ## Known issues and shortcuts
-- Killing the process (not Ctrl+C/closing the window) skips DISCONNECT; the PS5 then refuses sessions for ~1 min.
-- The ctrl connection needs about 100 ms of pause after the session request.
+- Killing the process skips DISCONNECT (the PS5 then refuses sessions for ~1 min); the ctrl
+  connection needs ~100 ms of pause after the session request.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
-- Not built: touchpad touches, microphone, HDR, mute LED; audio plays
-  on the default device's first two channels, 48 kHz or no sound.
+- Not built: touchpad touches, microphone, HDR, mute LED; audio only on the default device's first 2 channels at 48 kHz.
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
 ## Next
-- All planned phases are built. Untested by the developer's choice: wake from rest
-  mode (7), trigger resistance (11), Bluetooth (10). Test those first if they misbehave.
+- All built. Untested by the developer's choice: wake from rest (7), trigger resistance (11), Bluetooth (10).
 
 ## Commands
 ```
 cargo test                             # unit tests
 cargo run                              # search the LAN for a PS5
 cargo run -- pair <PIN> <ACCOUNT_ID>   # pair (Link Device screen open on the PS5)
-cargo run --release -- connect [SECS]  # play (wakes the PS5); F11 = full screen (confirmed); close to end
+cargo run --release -- psn-login       # PSN sign-in for the game name/icon (NPSSO on the clipboard)
+cargo run --release -- connect [SECS]  # play until the window closes (wakes the PS5); F11 = full screen
+cargo build --release                  # also updates what the desktop shortcut runs (target\release)
 ```
