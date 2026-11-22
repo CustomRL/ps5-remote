@@ -1,19 +1,25 @@
 //! The video window: a plain Win32 window. Its message loop runs on the main
 //! thread; the GPU draws into it from the video thread (see render.rs).
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
     WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_F11, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRect, CW_USEDEFAULT, CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_ERASEBKGND,
-    WM_SETICON, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    AdjustWindowRect, CS_DBLCLKS, CW_USEDEFAULT, CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DispatchMessageW, GWL_STYLE, GetWindowLongW, GetWindowPlacement, HICON, HTCLIENT, HWND_TOP,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SWP_FRAMECHANGED,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetCursor, SetWindowLongW,
+    SetWindowPlacement, SetWindowPos, SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_CLOSE,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_SETCURSOR, WM_SETICON, WM_SYSKEYDOWN, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{HSTRING, Result, w};
 
@@ -29,8 +35,67 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         // The GPU paints every pixel; skipping the erase avoids flicker.
         WM_ERASEBKGND => LRESULT(1),
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            let full_screen = WINDOWED.lock().unwrap().is_some();
+            if !(key == VK_F11 || msg == WM_SYSKEYDOWN && key == VK_RETURN || key == VK_ESCAPE && full_screen) {
+                // SAFETY: the default handler, called with the message we were given.
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            }
+            // Bit 30 set means auto-repeat from holding the key.
+            if lparam.0 >> 30 & 1 == 0 {
+                toggle_full_screen(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            toggle_full_screen(hwnd);
+            LRESULT(0)
+        }
+        // No mouse pointer over the picture in full screen.
+        WM_SETCURSOR if lparam.0 as u32 & 0xffff == HTCLIENT && WINDOWED.lock().unwrap().is_some() => {
+            // SAFETY: hiding the cursor while it's over our window.
+            unsafe { SetCursor(None) };
+            LRESULT(1)
+        }
         // SAFETY: the default handler, called with the message we were given.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Where the window was before full screen; Some while in full screen.
+static WINDOWED: Mutex<Option<WINDOWPLACEMENT>> = Mutex::new(None);
+
+/// Borderless full screen on the window's monitor, or back (Raymond Chen's
+/// recipe). A flip-model swap chain covering the monitor presents as directly
+/// as exclusive full screen; render.rs follows the size change.
+fn toggle_full_screen(hwnd: HWND) {
+    // Taken out first: SetWindowPos sends messages that check WINDOWED.
+    let windowed = WINDOWED.lock().unwrap().take();
+    // SAFETY: plain Win32 calls on our own window, on its own thread.
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        match windowed {
+            Some(placement) => {
+                SetWindowLongW(hwnd, GWL_STYLE, (style | WS_OVERLAPPEDWINDOW.0) as i32);
+                let _ = SetWindowPlacement(hwnd, &placement);
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+                let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+            }
+            None => {
+                let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+                let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+                let monitor_found = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);
+                if GetWindowPlacement(hwnd, &mut placement).is_err() || !monitor_found.as_bool() {
+                    return;
+                }
+                *WINDOWED.lock().unwrap() = Some(placement);
+                SetWindowLongW(hwnd, GWL_STYLE, (style & !WS_OVERLAPPEDWINDOW.0) as i32);
+                let r = monitor.rcMonitor;
+                let flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+                let _ = SetWindowPos(hwnd, Some(HWND_TOP), r.left, r.top, r.right - r.left, r.bottom - r.top, flags);
+            }
+        }
     }
 }
 
@@ -51,6 +116,7 @@ impl Window {
             );
             let instance = GetModuleHandleW(None)?;
             let class = WNDCLASSW {
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(window_proc),
                 hInstance: instance.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
@@ -160,6 +226,31 @@ impl Drop for Window {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    #[test]
+    fn f11_toggles_borderless_full_screen() {
+        let window = Window::open("full screen test", 320, 180).unwrap();
+        let hwnd = window.hwnd;
+        // SAFETY: Win32 calls on the test's own window, on its own thread.
+        let rect = || unsafe {
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).unwrap();
+            r
+        };
+        let f11 = || unsafe { SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(VK_F11.0 as usize)), Some(LPARAM(0))) };
+        let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: as above.
+        assert!(unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor) }.as_bool());
+
+        let windowed = rect();
+        f11();
+        assert_eq!(rect(), monitor.rcMonitor);
+        f11();
+        assert_eq!(rect(), windowed);
+    }
+
     #[test]
     fn makes_an_icon_from_a_png() {
         // A 2x2 opaque red PNG.

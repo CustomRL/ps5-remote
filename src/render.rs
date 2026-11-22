@@ -95,6 +95,8 @@ impl Renderer {
                 ..Default::default()
             };
             let swap_chain = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
+            // Alt+Enter is window.rs's borderless full screen, not DXGI's exclusive mode.
+            factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             Ok(Renderer {
                 hwnd,
                 video_device: device.cast()?,
