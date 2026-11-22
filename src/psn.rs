@@ -1,6 +1,6 @@
-//! PSN sign-in and game artwork, through the PlayStation App's API with the
-//! endpoints, parameters and public app credentials PSNAWP uses
-//! (psnawp_api/core/authenticator.py, models/game_title.py). It's unofficial:
+//! PSN sign-in and what the account is playing, through the PlayStation App's
+//! API with the endpoints, parameters and public app credentials PSNAWP uses
+//! (psnawp_api/core/authenticator.py, presence). It's unofficial:
 //! Sony can change it. Signing in trades an NPSSO cookie for a refresh token
 //! (about 2 months), kept in %APPDATA%\ps5-remote\psn.txt; each session trades
 //! that for a 1-hour access token. Tokens are secrets: never print or commit them.
@@ -146,35 +146,38 @@ impl Psn {
         Ok(Some(Psn { access_token }))
     }
 
-    /// A game's square key art (PNG or JPEG), by the title ID the PS5 reports.
-    pub fn game_icon(&self, title_id: &str) -> Result<Vec<u8>, Box<dyn Error>> {
-        // The ID comes from any device on the LAN, and goes into a curl config.
-        if title_id.is_empty() || title_id.len() > 12 || !title_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err(format!("odd title ID {title_id:?}").into());
-        }
+    /// The game this account is playing now, from its PSN presence (what friends
+    /// see). The PS5's own discovery replies don't say.
+    pub fn now_playing(&self) -> Result<Option<Playing>, Box<dyn Error>> {
         let json = curl(&format!(
-            "url = \"https://m.np.playstation.com/api/catalog/v2/titles/{title_id}_00/concepts?age=99&country=US&language=en-US\"\n\
+            "url = \"https://m.np.playstation.com/api/userProfile/v1/internal/users/me/basicPresences?type=primary\"\n\
              header = \"Authorization: Bearer {}\"\n",
             self.access_token
         ))?;
-        let url = master_image(&serde_json::from_slice(&json)?).ok_or("the catalog has no key art for it")?;
-        if !url.starts_with("https://") {
-            return Err("the catalog's image isn't HTTPS".into());
-        }
-        curl(&format!("url = {}\n", quoted(&url)))
+        Ok(playing(&serde_json::from_slice(&json)?))
     }
 }
 
-/// The first image URL tagged MASTER (the square key art), wherever the catalog nests it.
-fn master_image(v: &Value) -> Option<String> {
-    match v {
-        Value::Object(o) if ["type", "role"].iter().any(|k| o.get(*k).and_then(Value::as_str) == Some("MASTER")) => {
-            o.get("url")?.as_str().map(str::to_string)
-        }
-        Value::Object(o) => o.values().find_map(master_image),
-        Value::Array(a) => a.iter().find_map(master_image),
-        _ => None,
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playing {
+    pub name: String,
+    pub icon_url: Option<String>,
+}
+
+fn playing(presence: &Value) -> Option<Playing> {
+    let game = &presence["basicPresence"]["gameTitleInfoList"][0];
+    // PS5 games carry conceptIconUrl; PS4 games npTitleIconUrl (per the psn-api
+    // docs; not seen here yet).
+    let icon = game["conceptIconUrl"].as_str().or(game["npTitleIconUrl"].as_str());
+    Some(Playing { name: game["titleName"].as_str()?.to_string(), icon_url: icon.map(str::to_string) })
+}
+
+/// An image from Sony's image server.
+pub fn download(url: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    if !url.starts_with("https://") {
+        return Err("the image isn't HTTPS".into());
     }
+    curl(&format!("url = {}\n", quoted(url)))
 }
 
 #[cfg(test)]
@@ -200,24 +203,23 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_key_art() {
-        let catalog: Value = serde_json::from_str(
-            r#"[{"name":"Game","media":{"images":[
-                {"type":"BACKGROUND","url":"https://example.com/bg.jpg"},
-                {"type":"MASTER","url":"https://example.com/master.png"}]}}]"#,
-        )
-        .unwrap();
-        assert_eq!(master_image(&catalog).as_deref(), Some("https://example.com/master.png"));
-        assert_eq!(master_image(&serde_json::json!([{"media": []}])), None);
+    fn reads_what_is_playing() {
+        let presence = serde_json::json!({"basicPresence": {"availability": "availableToPlay", "gameTitleInfoList": [{
+            "conceptIconUrl": "https://image.api.playstation.com/x.png", "format": "PS5",
+            "npTitleId": "PPSA00000_00", "titleName": "Some Game"}]}});
+        let expected = Playing { name: "Some Game".into(), icon_url: Some("https://image.api.playstation.com/x.png".into()) };
+        assert_eq!(playing(&presence), Some(expected));
+        assert_eq!(playing(&serde_json::json!({"basicPresence": {"availability": "availableToPlay"}})), None);
     }
 
-    /// Needs `psn-login` first; prints what the catalog returns for ASTRO's PLAYROOM.
+    /// Needs `psn-login` first, and a game running.
     #[test]
     #[ignore]
-    fn looks_up_a_game_icon() {
+    fn follows_what_is_playing() {
         let psn = Psn::sign_in().unwrap().expect("run psn-login first");
-        let icon = psn.game_icon("PPSA01325").unwrap();
-        println!("{} bytes of key art", icon.len());
+        let game = psn.now_playing().unwrap().expect("start a game first");
+        let icon = download(game.icon_url.as_deref().unwrap()).unwrap();
+        println!("{}: {} bytes of icon", game.name, icon.len());
         crate::window::icon_from_image(&icon).unwrap();
     }
 }

@@ -7,7 +7,6 @@
 
 use crate::audio::{self, Audio};
 use crate::credentials;
-use crate::discovery;
 use crate::dualsense;
 use crate::feedback::{self, ControllerState};
 use crate::haptics::{self, Haptics};
@@ -142,7 +141,7 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
         let (stop, stats) = (stop.clone(), stats.clone());
         thread::spawn(move || network_loop(stream, pad, &stop, max_secs, &stats).map_err(|e| e.to_string()))
     };
-    let games = game_thread(ps5);
+    let games = game_thread();
     while window.pump() && !stop.load(Ordering::Relaxed) && !net.is_finished() {
         if let Ok(game) = games.try_recv() {
             window.set_title(&game.title);
@@ -242,50 +241,50 @@ fn network_loop(
     result
 }
 
-/// The running game, for the window: its name and, when signed in to PSN, its
-/// key art as an icon (see window::icon_from_image).
+/// The running game, for the window: its name and icon (see window::icon_from_image).
 struct Game {
     title: String,
     icon: Option<isize>,
 }
 
-/// Follows the running game through the PS5's discovery replies (polled every
-/// 5 s); a missed reply changes nothing.
-fn game_thread(ps5: IpAddr) -> Receiver<Game> {
+/// Follows what the PSN account is playing (polled every 10 s, gently on an
+/// unofficial API). Needs `psn-login`.
+fn game_thread() -> Receiver<Game> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let psn = match psn::Psn::sign_in() {
-            Ok(Some(psn)) => Some(psn),
-            Ok(None) => {
-                println!("Game icons: off (sign in with `ps5-remote psn-login`).");
-                None
-            }
-            Err(e) => {
-                println!("Game icons: off ({e}).");
-                None
-            }
+            Ok(Some(psn)) => psn,
+            Ok(None) => return println!("Game name and icon: off (sign in with `ps5-remote psn-login`)."),
+            Err(e) => return println!("Game name and icon: off ({e})."),
         };
-        let mut last_id = None;
+        let (mut last, mut last_error) = (None, String::new());
         loop {
-            let host = discovery::search(Duration::from_secs(1)).ok().and_then(|h| h.into_iter().find(|h| h.addr.ip() == ps5));
-            if let Some(host) = host {
-                let id = host.headers.get("running-app-titleid").cloned();
-                if id != last_id {
-                    last_id = id.clone();
-                    let title = match host.headers.get("running-app-name") {
-                        Some(game) => format!("{game} - PS5 Remote"),
-                        None => String::from("PS5 Remote"),
+            match psn.now_playing() {
+                Ok(playing) if playing != last => {
+                    last = playing.clone();
+                    let game = match playing {
+                        Some(p) => Game {
+                            title: format!("{} - PS5 Remote", p.name),
+                            icon: p.icon_url.and_then(|url| {
+                                let icon = psn::download(&url).and_then(|image| Ok(window::icon_from_image(&image)?));
+                                icon.map_err(|e| println!("Game icon: {e}")).ok()
+                            }),
+                        },
+                        None => Game { title: String::from("PS5 Remote"), icon: None },
                     };
-                    let icon = id.zip(psn.as_ref()).and_then(|(id, psn)| {
-                        let icon = psn.game_icon(&id).and_then(|art| Ok(window::icon_from_image(&art)?));
-                        icon.map_err(|e| println!("Game icon for {id}: {e}")).ok()
-                    });
-                    if tx.send(Game { title, icon }).is_err() {
+                    if tx.send(game).is_err() {
                         return;
                     }
                 }
+                Ok(_) => {}
+                // Said once, not every 10 s.
+                Err(e) if e.to_string() != last_error => {
+                    last_error = e.to_string();
+                    println!("Game name: {e}");
+                }
+                Err(_) => {}
             }
-            thread::sleep(Duration::from_secs(5));
+            thread::sleep(Duration::from_secs(10));
         }
     });
     rx
