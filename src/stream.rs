@@ -323,10 +323,10 @@ impl Stream {
                         let _ = pad.send(out);
                     }
                 }
-                Some(Packet::Av(packet)) => {
+                Some(Packet::Av(packet, key_pos)) => {
                     self.av_packets += 1;
                     self.av_since_report = self.av_since_report.saturating_add(1);
-                    self.handle_av(&packet)?;
+                    self.handle_av(&packet, key_pos)?;
                 }
                 Some(Packet::BadMac) => self.bad_macs += 1,
                 _ => {}
@@ -336,10 +336,10 @@ impl Stream {
     }
 
     /// Decrypts an AV packet's data; audio goes to playback, video to frame assembly.
-    fn handle_av(&mut self, packet: &[u8]) -> Result<(), Box<dyn Error>> {
+    fn handle_av(&mut self, packet: &[u8], key_pos: u64) -> Result<(), Box<dyn Error>> {
         let (Some(h), Some(crypt)) = (video::parse_av(packet), &self.takion.crypt_remote) else { return Ok(()) };
         let mut data = packet[h.data_offset..].to_vec();
-        crypt.decrypt(h.key_pos as u64 + 16, &mut data);
+        crypt.decrypt(key_pos + 16, &mut data);
         if h.is_haptics {
             self.haptic_frames += 1;
             if let Some(haptics) = &mut self.haptics {

@@ -9,8 +9,7 @@ project must be AGPL-3.0 too if it is ever shared.
 7. Wake from rest mode (`connect` does it). **Code done; not yet tested in rest mode.**
 8. Picture quality and latency. **Done, verified:** 1080p60, 60 Mbit/s target,
    H.265 when Windows has a working HEVC decoder (else H.264), delay capped.
-   All on the GPU: Media Foundation decodes into D3D11 textures, the D3D11 video processor
-   converts and scales, a flip-model swap chain presents. The developer confirmed it looks better.
+   All on the GPU (Media Foundation, D3D11 video processor, flip swap chain). Developer confirmed.
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. **Code done (0x31 input, CRC-32 output); not yet tried over Bluetooth.**
 11. Haptics, rumble, triggers, lights. **Haptics verified: the developer felt them** (on
@@ -33,20 +32,21 @@ project must be AGPL-3.0 too if it is ever shared.
 - `psn.rs` PSN sign-in and presence via curl.exe (refresh token in `psn.txt`, secret); `audio.rs` Opus to cpal; `play.rs` the session runner (window, title, network, DualSense, video threads).
 
 ## Verified (2026-11-21, real PS5 unless noted)
-- 40 unit tests (+2 ignored: `decoders_start` needs the GPU, `follows_what_is_playing` a PSN sign-in).
+- 41 unit tests (+2 ignored: `decoders_start` needs the GPU, `follows_what_is_playing` a PSN sign-in).
 - H.265 1080p all on the GPU: ~30 Mbit/s, ~0.8 ms CPU per frame, 0 lost, 0 errors, 0 skipped, 0 behind.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
 
 ## Known issues and shortcuts
 - Killing the process skips DISCONNECT (PS5 refuses sessions ~1 min); ctrl needs ~100 ms after the session request.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
-- Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
-- `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
-- Not built: touchpad touches, microphone, HDR, mute LED; audio only on the default device's first 2 channels at 48 kHz.
+- Fixed: play froze after 15-30 min (PS5 key position passed 2^32, every MAC failed). Unit-tested only.
+- PSN access token lasts an hour and isn't renewed: in longer sessions the title stops following the game.
+- `ponytail:` shortcuts: data chunks acked unordered, motion data idle.
+- Not built: CPU decoding (needs a D3D11 GPU), touchpad touches, microphone, HDR, mute LED; audio only on the default device's first 2 channels at 48 kHz.
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
 ## Next
-- All built. Untested by the developer's choice: wake from rest (7), trigger resistance (11), Bluetooth (10).
+- Play past 30 min to confirm the freeze fix. Untested by choice: rest wake (7), triggers (11), Bluetooth (10).
 
 ## Commands
 ```

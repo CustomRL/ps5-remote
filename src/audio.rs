@@ -182,7 +182,6 @@ mod tests {
             unit_index: 0,
             units_total: 3,
             units_fec: size << 8 | 1 << 4 | 2,
-            key_pos: 0,
             adaptive_stream_index: 0,
             data_offset: 0,
         };

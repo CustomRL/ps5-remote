@@ -53,7 +53,6 @@ pub struct AvHeader {
     pub unit_index: u16,
     pub units_total: u16,
     pub units_fec: u16,
-    pub key_pos: u32,
     pub adaptive_stream_index: u8,
     /// Where the (encrypted) unit data starts in the packet.
     pub data_offset: usize,
@@ -95,7 +94,6 @@ pub fn parse_av(packet: &[u8]) -> Option<AvHeader> {
         unit_index: unit_index as u16,
         units_total: units_total as u16,
         units_fec: units_fec as u16,
-        key_pos: u32::from_be_bytes(av[0xd..0x11].try_into().unwrap()),
         adaptive_stream_index: if is_video { av[0x13] >> 5 } else { 0 },
         data_offset: offset,
     })
@@ -212,7 +210,6 @@ mod tests {
             unit_index,
             units_total,
             units_fec,
-            key_pos: 0,
             adaptive_stream_index: 0,
             data_offset: 0,
         }
@@ -238,12 +235,11 @@ mod tests {
         p[3..5].copy_from_slice(&7u16.to_be_bytes()); // frame index
         let dword: u32 = (3 << 21) | ((10 - 1) << 10) | 2; // unit 3 of 10, 2 of them FEC
         p[5..9].copy_from_slice(&dword.to_be_bytes());
-        p[0xe..0x12].copy_from_slice(&0x1234u32.to_be_bytes()); // key position
         p[0x14] = 1 << 5; // adaptive stream 1
         let h = parse_av(&p).unwrap();
         assert!(h.is_video);
         assert_eq!((h.frame_index, h.unit_index, h.units_total, h.units_fec), (7, 3, 10, 2));
-        assert_eq!((h.key_pos, h.adaptive_stream_index, h.data_offset), (0x1234, 1, 0x15));
+        assert_eq!((h.adaptive_stream_index, h.data_offset), (1, 0x15));
         p[0] = 0x12; // NALU info structs: 3 more header bytes
         assert_eq!(parse_av(&p).unwrap().data_offset, 0x18);
         assert!(parse_av(&p[..10]).is_none());

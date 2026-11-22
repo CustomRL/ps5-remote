@@ -29,8 +29,8 @@ const HEADER: usize = 16;
 pub enum Packet {
     /// A data chunk (already acked). `data_type` 0 is protobuf.
     Data { data_type: u8, payload: Vec<u8> },
-    /// A whole video or audio packet; its unit data is still encrypted.
-    Av(Vec<u8>),
+    /// A whole video or audio packet and its full key position; its unit data is still encrypted.
+    Av(Vec<u8>, u64),
     /// A packet whose MAC didn't verify; dropped.
     BadMac,
     Other,
@@ -42,6 +42,8 @@ pub struct Takion {
     tag_remote: u32,
     seq_local: u32,
     key_pos_local: u64,
+    /// The PS5's newest verified key position; see full_key_pos().
+    key_pos_remote: u64,
     pub crypt_local: Option<GkCrypt>,
     pub crypt_remote: Option<GkCrypt>,
     /// Newest packet index seen for video and audio.
@@ -117,6 +119,14 @@ fn packet_mac(crypt: &GkCrypt, packet: &mut [u8], key_pos: u64) -> Option<[u8; 4
     Some(mac)
 }
 
+/// Packets carry only the low 32 bits of the PS5's key position, which passes
+/// 2^32 after 15-30 minutes of play. Like chiaki_key_state_request_pos(), take
+/// the position with those low bits nearest the last verified one.
+fn full_key_pos(prev: u64, low: u32) -> u64 {
+    let step = low.wrapping_sub(prev as u32) as i32 as i64;
+    prev.checked_add_signed(step).unwrap_or(low as u64)
+}
+
 fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes(b[..4].try_into().unwrap())
 }
@@ -128,19 +138,7 @@ impl Takion {
         sock.connect((ps5, PORT))?;
         set_receive_buffer(&sock, RECEIVE_BUFFER)?;
         let tag_local = getrandom::u32()?;
-        let mut t = Takion {
-            sock,
-            tag_local,
-            tag_remote: 0,
-            seq_local: tag_local,
-            key_pos_local: 0,
-            crypt_local: None,
-            crypt_remote: None,
-            last_av_index: [None; 2],
-            missing_av_packets: 0,
-            last_recv_return: None,
-            longest_away: Duration::ZERO,
-        };
+        let mut t = Takion::new(sock, tag_local);
 
         let mut init = t.header(0, CHUNK_INIT, 0, 0x10);
         init.extend(tag_local.to_be_bytes());
@@ -165,6 +163,23 @@ impl Takion {
         t.sock.set_read_timeout(None)?;
         t.sock.set_nonblocking(true)?;
         Ok(t)
+    }
+
+    fn new(sock: UdpSocket, tag_local: u32) -> Self {
+        Takion {
+            sock,
+            tag_local,
+            tag_remote: 0,
+            seq_local: tag_local,
+            key_pos_local: 0,
+            key_pos_remote: 0,
+            crypt_local: None,
+            crypt_remote: None,
+            last_av_index: [None; 2],
+            missing_av_packets: 0,
+            last_recv_return: None,
+            longest_away: Duration::ZERO,
+        }
     }
 
     /// Sends a handshake packet and returns the payload of the expected reply.
@@ -346,20 +361,20 @@ impl Takion {
                 *last = Some(index);
             }
         }
+        let mut key_pos = 0;
         if let (Some(crypt), Some((mac_off, pos_off))) = (&self.crypt_remote, mac_offsets(packet_type)) {
             if packet.len() < pos_off + 4 {
                 return Ok(Some(Packet::BadMac));
             }
-            // ponytail: 32-bit key positions; chiaki tracks a 64-bit position across
-            // wraparound, which a stream only reaches after about 4 GB.
-            let key_pos = be32(&packet[pos_off..]) as u64;
+            key_pos = full_key_pos(self.key_pos_remote, be32(&packet[pos_off..]));
             let got: [u8; 4] = packet[mac_off..mac_off + 4].try_into().unwrap();
             if packet_mac(crypt, packet, key_pos) != Some(got) {
                 return Ok(Some(Packet::BadMac));
             }
+            self.key_pos_remote = key_pos;
         }
         match packet_type {
-            TYPE_VIDEO | TYPE_AUDIO => Ok(Some(Packet::Av(packet.to_vec()))),
+            TYPE_VIDEO | TYPE_AUDIO => Ok(Some(Packet::Av(packet.to_vec(), key_pos))),
             TYPE_CONTROL => {
                 let Some((CHUNK_DATA, _, payload)) = self.parse_control(packet) else {
                     return Ok(Some(Packet::Other));
@@ -374,6 +389,39 @@ impl Takion {
                 Ok(Some(Packet::Data { data_type, payload: data }))
             }
             _ => Ok(Some(Packet::Other)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A video packet as the PS5 sends it at `key_pos`: the position's low 32 bits plus the MAC.
+    fn video_packet(crypt: &GkCrypt, key_pos: u64) -> Vec<u8> {
+        let mut p = vec![TYPE_VIDEO; 0x20];
+        p[0xe..0x12].copy_from_slice(&(key_pos as u32).to_be_bytes());
+        let mac = packet_mac(crypt, &mut p, key_pos).unwrap();
+        p[0xa..0xe].copy_from_slice(&mac);
+        p
+    }
+
+    // Sessions froze after 15-30 minutes of play: the PS5's key position passed
+    // 2^32 bytes and every packet after that failed its MAC.
+    #[test]
+    fn accepts_packets_past_4_gb_of_stream() {
+        let (ps5, sock) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
+        ps5.connect(sock.local_addr().unwrap()).unwrap();
+        sock.connect(ps5.local_addr().unwrap()).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let mut t = Takion::new(sock, 0);
+        t.crypt_remote = Some(GkCrypt::new(3, &[1; 16], &[2; 32]));
+        let crypt = GkCrypt::new(3, &[1; 16], &[2; 32]);
+        // Steps under 2^31, a crossing of 2^32, and a late packet from before it.
+        for key_pos in [0, 0x7000_0000, 0xe000_0000, 0x1_0000_0010, 0xffff_ff00, 0x1_5000_0000] {
+            ps5.send(&video_packet(&crypt, key_pos)).unwrap();
+            let got = t.recv(Duration::from_secs(1)).unwrap();
+            assert!(matches!(got, Some(Packet::Av(_, pos)) if pos == key_pos), "key position {key_pos:#x} was rejected");
         }
     }
 }
