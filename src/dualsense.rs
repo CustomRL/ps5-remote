@@ -89,13 +89,25 @@ pub enum Output {
     Triggers { left: (u8, [u8; 10]), right: (u8, [u8; 10]) },
     /// Motor strengths, 0-255.
     Rumble { left: u8, right: u8 },
+    /// Light bar colour (red, green, blue) and the player number on the
+    /// player LEDs (None: off).
+    Lights { rgb: [u8; 3], player: Option<u8> },
 }
 
 /// Turns every effect off; sent when the session ends so a trigger isn't left stiff.
-pub const RESET: [Output; 2] = [
+pub const RESET: [Output; 3] = [
     Output::Triggers { left: (0x05, [0; 10]), right: (0x05, [0; 10]) },
     Output::Rumble { left: 0, right: 0 },
+    Output::Lights { rgb: [0; 3], player: None },
 ];
+
+/// The player LEDs' pattern for a player index, as SDL lights them: the centre
+/// LED for the first player, then two, three, four and all five LEDs. 0x20
+/// switches them at once instead of fading.
+fn player_leds(player: Option<u8>) -> u8 {
+    const LEDS: [u8; 5] = [0x04, 0x0a, 0x15, 0x1b, 0x1f];
+    player.map_or(0, |p| LEDS[p as usize % LEDS.len()] | 0x20)
+}
 
 /// The USB output report (0x02) for a command. Byte offsets are SDL's
 /// DS5EffectsState plus one for the report ID; the flag bits are what chiaki-ng
@@ -117,6 +129,13 @@ pub fn output_report(out: &Output) -> [u8; 48] {
             r[39] = 0x04; // rumble as current firmware expects it
             r[3] = *right;
             r[4] = *left;
+        }
+        Output::Lights { rgb, player } => {
+            // Light bar and player LEDs. Over Bluetooth the light bar may first
+            // need hid-playstation's "lightbar setup" release; USB doesn't.
+            r[2] |= 0x04 | 0x10;
+            r[44] = player_leds(*player);
+            r[45..48].copy_from_slice(rgb);
         }
     }
     r
@@ -185,6 +204,12 @@ mod tests {
 
         let r = output_report(&Output::Rumble { left: 200, right: 100 });
         assert_eq!((r[1], r[2], r[3], r[4], r[39]), (0x02, 0x40, 100, 200, 0x04));
+
+        // Offsets from hid-playstation's dualsense_output_report_common, plus the report ID.
+        let r = output_report(&Output::Lights { rgb: [255, 128, 0], player: Some(1) });
+        assert_eq!((r[1], r[2], r[44], &r[45..48]), (0x00, 0x40 | 0x04 | 0x10, 0x0a | 0x20, &[255u8, 128, 0][..]));
+        let r = output_report(&Output::Lights { rgb: [0; 3], player: None });
+        assert_eq!((r[44], &r[45..48]), (0x00, &[0u8; 3][..]));
     }
 
     #[test]

@@ -14,10 +14,10 @@ project must be AGPL-3.0 too if it is ever shared.
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. **Code done (report 0x31, CRC-32 output); USB
     regression-checked; not yet tried over Bluetooth.**
-11. Haptics, rumble and adaptive triggers. **Haptics verified: the developer felt
-    them** (~100 packets/s, on the DualSense's actuators via its sound device,
-    channels 3-4; else as rumble). Triggers unverified: a 2 min game session
-    sent only 1 trigger command.
+11. Haptics, rumble, triggers, lights. **Haptics verified: the developer felt them** (on
+    the DualSense's actuators via its sound device, channels 3-4; else as rumble).
+    Triggers unverified: 2 min of play sent 1 trigger command. Light bar + player LEDs from pad info (type 9; PS5 says
+    player 0 = centre LED): written without errors, colours not yet seen by the developer.
 12. Window title and icon follow the game being played: the account's PSN presence, every
     10 s, after `psn-login` (PS5 discovery doesn't report it). **Developer confirmed title + icon.**
 
@@ -42,7 +42,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
-- Not built: touchpad touches, lightbar/player LEDs, microphone, HDR; audio plays
+- Not built: touchpad touches, microphone, HDR, mute LED; audio plays
   on the default device's first two channels, 48 kHz or no sound.
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 

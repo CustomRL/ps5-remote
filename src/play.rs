@@ -212,7 +212,7 @@ fn network_loop(
             let attempts = (stats.decoded.load(Ordering::Relaxed) + stats.errors.load(Ordering::Relaxed)).max(1);
             println!(
                 "  {:>4.0}s  video: {:.1} Mbit/s, {} frames ({} rebuilt by FEC), {} lost, {} decoded, {} decode errors; \
-                 audio: {} frames, {} concealed; haptics: {} packets, {} trigger/rumble commands; {} MAC failures\n         \
+                 audio: {} frames, {} concealed; haptics: {} packets, {} controller commands; {} MAC failures\n         \
                  network: {} packets missing on arrival, longest away from socket {:.1} ms; \
                  GPU: {:.1} ms decode + {:.1} ms draw per frame, {} frames behind, {} skipped to catch up",
                 start.elapsed().as_secs_f32(),
@@ -302,14 +302,22 @@ fn controller_thread(commands: Receiver<dualsense::Output>) -> Result<Receiver<C
         let mut last = None;
         // Which form output reports take depends on how the controller is connected.
         let (mut bluetooth, mut seq) = (false, 0u8);
+        let mut write_failed = false;
         let mut send = |out: &dualsense::Output, bluetooth: bool| {
             let usb = dualsense::output_report(out);
-            let _ = if bluetooth {
+            let written = if bluetooth {
                 seq = seq.wrapping_add(1);
                 device.write(&dualsense::bluetooth_report(&usb, seq))
             } else {
                 device.write(&usb)
             };
+            // Said once: a failing write fails every time.
+            if let Err(e) = written {
+                if !write_failed {
+                    write_failed = true;
+                    eprintln!("DualSense write failed: {e}");
+                }
+            }
         };
         loop {
             // Commands go out between reads; the DualSense reports every few

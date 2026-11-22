@@ -68,8 +68,10 @@ pub struct Stream {
     pub audio: Option<Audio>,
     /// Plays haptics packets when set.
     pub haptics: Option<Haptics>,
-    /// Rumble and trigger-effect commands for the controller go here.
+    /// Rumble, trigger-effect and light commands for the controller go here.
     pub pad_out: Option<Sender<dualsense::Output>>,
+    /// The lights last sent: the PS5 repeats pad info, and only changes go to the controller.
+    lights: Option<dualsense::Output>,
     /// Haptics frames and controller commands received, for the stats line.
     pub haptic_frames: u64,
     pub controller_commands: u64,
@@ -81,12 +83,18 @@ pub struct Stream {
 
 /// A controller command in a non-protobuf data message (chiaki-ng
 /// streamconnection.c): type 7 is rumble [?, left, right]; type 11 is trigger
-/// effects [?, left type, right type, ?, ?, left params x10, right params x10].
+/// effects [?, left type, right type, ?, ?, left params x10, right params x10];
+/// type 9 is pad info, whose player index and light bar colour sit at 8 and
+/// 9..12 in its 25-byte form, or 0 and 1..4 in its 17-byte form.
 fn controller_message(data_type: u8, p: &[u8]) -> Option<dualsense::Output> {
     const RUMBLE: u8 = 7;
+    const PAD_INFO: u8 = 9;
     const TRIGGER_EFFECTS: u8 = 11;
+    let lights = |i: usize| dualsense::Output::Lights { rgb: p[i + 1..i + 4].try_into().unwrap(), player: Some(p[i]) };
     match data_type {
         RUMBLE if p.len() >= 3 => Some(dualsense::Output::Rumble { left: p[1], right: p[2] }),
+        PAD_INFO if p.len() == 25 => Some(lights(8)),
+        PAD_INFO if p.len() == 17 => Some(lights(0)),
         TRIGGER_EFFECTS if p.len() >= 25 => Some(dualsense::Output::Triggers {
             left: (p[1], p[5..15].try_into().unwrap()),
             right: (p[2], p[15..25].try_into().unwrap()),
@@ -153,6 +161,7 @@ impl Stream {
             audio: None,
             haptics: None,
             pad_out: None,
+            lights: None,
             haptic_frames: 0,
             controller_commands: 0,
             frames: 0,
@@ -299,7 +308,17 @@ impl Stream {
                     return Ok(Some((msg_type, payload)));
                 }
                 Some(Packet::Data { data_type, payload }) => {
-                    if let (Some(out), Some(pad)) = (controller_message(data_type, &payload), &self.pad_out) {
+                    let Some(out) = controller_message(data_type, &payload) else { continue };
+                    if let dualsense::Output::Lights { player, .. } = out {
+                        if self.lights.as_ref() == Some(&out) {
+                            continue;
+                        }
+                        if !matches!(self.lights, Some(dualsense::Output::Lights { player: p, .. }) if p == player) {
+                            println!("Controller: the PS5 calls it player {}.", player.unwrap_or(0));
+                        }
+                        self.lights = Some(out.clone());
+                    }
+                    if let Some(pad) = &self.pad_out {
                         self.controller_commands += 1;
                         let _ = pad.send(out);
                     }
@@ -413,7 +432,13 @@ mod tests {
         );
         assert_eq!(controller_message(7, &[0, 50, 60]), Some(dualsense::Output::Rumble { left: 50, right: 60 }));
         assert_eq!(controller_message(11, &t[..10]), None);
-        assert_eq!(controller_message(9, &t), None); // pad info: not handled
+
+        let mut pad_info = [0u8; 25];
+        pad_info[8..12].copy_from_slice(&[1, 255, 64, 0]);
+        let lights = Some(dualsense::Output::Lights { rgb: [255, 64, 0], player: Some(1) });
+        assert_eq!(controller_message(9, &pad_info), lights);
+        assert_eq!(controller_message(9, &pad_info[8..25]), lights, "the 17-byte form");
+        assert_eq!(controller_message(9, &pad_info[..20]), None);
     }
 
     #[test]
