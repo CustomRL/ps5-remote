@@ -19,7 +19,7 @@ project must be AGPL-3.0 too if it is ever shared.
     channels 3-4; else as rumble). Triggers unverified: a 2 min game session
     sent only 1 trigger command.
 12. Window title and icon follow the game being played: the account's PSN presence, every
-    10 s, after `psn-login` (PS5 discovery doesn't report it). **Title seen live (GTA VI).**
+    10 s, after `psn-login` (PS5 discovery doesn't report it). **Developer confirmed title + icon.**
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -55,5 +55,5 @@ project must be AGPL-3.0 too if it is ever shared.
 cargo test                             # unit tests
 cargo run                              # search the LAN for a PS5
 cargo run -- pair <PIN> <ACCOUNT_ID>   # pair (Link Device screen open on the PS5)
-cargo run --release -- connect [SECS]  # play (wakes the PS5); F11 = full screen; close window to end
+cargo run --release -- connect [SECS]  # play (wakes the PS5); F11 = full screen (confirmed); close to end
 ```
