@@ -12,8 +12,7 @@ project must be AGPL-3.0 too if it is ever shared.
    All on the GPU: Media Foundation decodes into D3D11 textures, the D3D11 video processor
    converts and scales, a flip-model swap chain presents. The developer confirmed it looks better.
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
-10. DualSense over Bluetooth. **Code done (report 0x31, CRC-32 output); USB
-    regression-checked; not yet tried over Bluetooth.**
+10. DualSense over Bluetooth. **Code done (0x31 input, CRC-32 output); not yet tried over Bluetooth.**
 11. Haptics, rumble, triggers, lights. **Haptics verified: the developer felt them** (on
     the DualSense's actuators via its sound device, channels 3-4; else as rumble).
     Triggers unverified: 2 min of play sent 1 trigger command. Light bar + player LEDs
@@ -39,8 +38,7 @@ project must be AGPL-3.0 too if it is ever shared.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
 
 ## Known issues and shortcuts
-- Killing the process skips DISCONNECT (the PS5 then refuses sessions for ~1 min); the ctrl
-  connection needs ~100 ms of pause after the session request.
+- Killing the process skips DISCONNECT (PS5 refuses sessions ~1 min); ctrl needs ~100 ms after the session request.
 - Dev PC burst loss: fixed by I219-V Receive Buffers 256 -> 2048 and Energy Efficient Ethernet off.
 - Needs a Direct3D 11 GPU with video decode; the CPU decode path (openh264) is gone.
 - `ponytail:` shortcuts: data chunks acked unordered, 32-bit key positions, motion data idle.
