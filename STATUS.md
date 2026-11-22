@@ -17,7 +17,7 @@ project must be AGPL-3.0 too if it is ever shared.
 11. Haptics, rumble, triggers, lights. **Haptics verified: the developer felt them** (on
     the DualSense's actuators via its sound device, channels 3-4; else as rumble).
     Triggers unverified: 2 min of play sent 1 trigger command. Light bar + player LEDs from pad info (type 9; PS5 says
-    player 0 = centre LED): written without errors, colours not yet seen by the developer.
+    player 0 = centre LED). **Developer confirmed the light bar follows the game.**
 12. Window title and icon follow the game being played: the account's PSN presence, every
     10 s, after `psn-login` (PS5 discovery doesn't report it). **Developer confirmed title + icon.**
 
