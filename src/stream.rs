@@ -222,6 +222,11 @@ impl Stream {
     }
 
     /// Sends whatever input packets a new controller state calls for.
+    /// See Takion::waker.
+    pub fn waker(&self) -> std::io::Result<std::net::UdpSocket> {
+        self.takion.waker()
+    }
+
     pub fn set_controller(&mut self, state: ControllerState) -> Result<(), Box<dyn Error>> {
         let out = self.feedback.update(state);
         self.send_feedback(out)
@@ -283,11 +288,15 @@ impl Stream {
         }
     }
 
-    /// Next protobuf message as (type, raw bytes), or None after `timeout`.
+    /// Next protobuf message as (type, raw bytes), or None after `timeout` or a
+    /// datagram on a waker().
     /// Counts video/audio packets and sends congestion reports meanwhile.
     pub fn next_message(&mut self, timeout: Duration) -> Result<Option<(u64, Vec<u8>)>, Box<dyn Error>> {
         let deadline = Instant::now() + timeout;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+            if self.takion.take_woken() {
+                return Ok(None); // controller input to send
+            }
             let due = self.feedback.tick();
             self.send_feedback(due)?;
             if self.last_congestion.elapsed() >= CONGESTION_INTERVAL {

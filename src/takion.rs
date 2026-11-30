@@ -53,6 +53,10 @@ pub struct Takion {
     last_recv_return: Option<Instant>,
     /// Longest time the thread spent away from the socket between reads.
     pub longest_away: Duration,
+    /// Loopback socket whose datagrams also end recv()'s wait; see waker().
+    wake: UdpSocket,
+    /// A wake-up arrived and nobody has taken it yet; see take_woken().
+    woken: bool,
 }
 
 /// Room for keyframe bursts. At 40 Mbit/s, Windows' 64 KB default (chiaki sets
@@ -69,17 +73,17 @@ fn set_receive_buffer(sock: &UdpSocket, bytes: i32) -> io::Result<()> {
     if r != 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// Waits until the socket has a datagram or `timeout` passes. The stream used to
+/// Waits until a socket has a datagram or `timeout` passes. The stream used to
 /// wait with a socket read timeout (SO_RCVTIMEO), set thousands of times a
 /// second; Microsoft documents a socket's state as indeterminate after such a
 /// timeout, and a 60 s session died with os error 997 (ERROR_IO_PENDING).
-fn wait_readable(sock: &UdpSocket, timeout: Duration) {
+fn wait_readable(socks: [&UdpSocket; 2], timeout: Duration) {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
-    let mut fd = WSAPOLLFD { fd: sock.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 };
+    let mut fds = socks.map(|s| WSAPOLLFD { fd: s.as_raw_socket() as usize, events: POLLRDNORM, revents: 0 });
     let ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
-    // SAFETY: one valid WSAPOLLFD for the length of the call.
-    unsafe { WSAPoll(&mut fd, 1, ms) };
+    // SAFETY: two valid WSAPOLLFDs for the length of the call.
+    unsafe { WSAPoll(fds.as_mut_ptr(), 2, ms) };
 }
 
 /// Receive errors that mean "nothing usable right now" rather than a dead stream.
@@ -138,7 +142,7 @@ impl Takion {
         sock.connect((ps5, PORT))?;
         set_receive_buffer(&sock, RECEIVE_BUFFER)?;
         let tag_local = getrandom::u32()?;
-        let mut t = Takion::new(sock, tag_local);
+        let mut t = Takion::new(sock, tag_local)?;
 
         let mut init = t.header(0, CHUNK_INIT, 0, 0x10);
         init.extend(tag_local.to_be_bytes());
@@ -165,8 +169,10 @@ impl Takion {
         Ok(t)
     }
 
-    fn new(sock: UdpSocket, tag_local: u32) -> Self {
-        Takion {
+    fn new(sock: UdpSocket, tag_local: u32) -> io::Result<Self> {
+        let wake = UdpSocket::bind("127.0.0.1:0")?;
+        wake.set_nonblocking(true)?;
+        Ok(Takion {
             sock,
             tag_local,
             tag_remote: 0,
@@ -179,7 +185,24 @@ impl Takion {
             missing_av_packets: 0,
             last_recv_return: None,
             longest_away: Duration::ZERO,
-        }
+            wake,
+            woken: false,
+        })
+    }
+
+    /// Whether a waker() datagram arrived since the last call. Kept until taken:
+    /// recv() may return a stream packet that arrived at the same time instead.
+    pub fn take_woken(&mut self) -> bool {
+        std::mem::take(&mut self.woken)
+    }
+
+    /// A socket whose datagrams end recv()'s wait at once. The DualSense thread
+    /// sends one with each new input; otherwise the input waits for the stream's
+    /// next packet or a Windows timer tick (every 15.6 ms by default).
+    pub fn waker(&self) -> io::Result<UdpSocket> {
+        let waker = UdpSocket::bind("127.0.0.1:0")?;
+        waker.connect(self.wake.local_addr()?)?;
+        Ok(waker)
     }
 
     /// Sends a handshake packet and returns the payload of the expected reply.
@@ -328,7 +351,10 @@ impl Takion {
             match self.sock.recv(&mut buf) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && !waited => {
-                    wait_readable(&self.sock, timeout);
+                    wait_readable([&self.sock, &self.wake], timeout);
+                    while self.wake.recv(&mut [0; 64]).is_ok() {
+                        self.woken = true;
+                    }
                     waited = true;
                 }
                 Err(e) if transient(&e) => {
@@ -406,15 +432,39 @@ mod tests {
         p
     }
 
-    // Sessions froze after 15-30 minutes of play: the PS5's key position passed
-    // 2^32 bytes and every packet after that failed its MAC.
-    #[test]
-    fn accepts_packets_past_4_gb_of_stream() {
+    /// A Takion connected to a stand-in PS5 socket on loopback.
+    fn takion_and_ps5() -> (Takion, UdpSocket) {
         let (ps5, sock) = (UdpSocket::bind("127.0.0.1:0").unwrap(), UdpSocket::bind("127.0.0.1:0").unwrap());
         ps5.connect(sock.local_addr().unwrap()).unwrap();
         sock.connect(ps5.local_addr().unwrap()).unwrap();
         sock.set_nonblocking(true).unwrap();
-        let mut t = Takion::new(sock, 0);
+        (Takion::new(sock, 0).unwrap(), ps5)
+    }
+
+    // Controller input waited for recv() to return: until the stream's next packet
+    // or a Windows timer tick, 7 ms on average and up to 18 ms in a live session.
+    #[test]
+    fn a_waker_ends_the_wait_at_once() {
+        let (mut t, _ps5) = takion_and_ps5();
+        let waker = t.waker().unwrap();
+        waker.send(&[0]).unwrap();
+        let start = Instant::now();
+        assert!(t.recv(Duration::from_secs(5)).unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_millis(500), "took {:?}", start.elapsed());
+        assert!(t.take_woken());
+        // A plain timeout isn't a wake-up (the session's 5 s STREAMINFO wait ended
+        // after 50 ms when they looked the same), and the next wait doesn't spin.
+        let start = Instant::now();
+        assert!(t.recv(Duration::from_millis(100)).unwrap().is_none());
+        assert!(start.elapsed() >= Duration::from_millis(80), "took {:?}", start.elapsed());
+        assert!(!t.take_woken());
+    }
+
+    // Sessions froze after 15-30 minutes of play: the PS5's key position passed
+    // 2^32 bytes and every packet after that failed its MAC.
+    #[test]
+    fn accepts_packets_past_4_gb_of_stream() {
+        let (mut t, ps5) = takion_and_ps5();
         t.crypt_remote = Some(GkCrypt::new(3, &[1; 16], &[2; 32]));
         let crypt = GkCrypt::new(3, &[1; 16], &[2; 32]);
         // Steps under 2^31, a crossing of 2^32, and a late packet from before it.

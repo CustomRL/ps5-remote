@@ -19,7 +19,7 @@ use crate::video::Codec;
 use crate::psn;
 use crate::window::{self, Window};
 use std::error::Error;
-use std::net::IpAddr;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -129,7 +129,7 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
         }
     };
     stream.pad_out = Some(pad_out);
-    let pad = controller_thread(pad_commands)?;
+    let pad = controller_thread(pad_commands, stream.waker()?)?;
     println!("Step 4: DualSense found. Close the window or press Ctrl+C to end the session.");
     println!("Full screen: F11, Alt+Enter or double-click (Esc leaves).");
 
@@ -180,6 +180,7 @@ fn network_loop(
         }
         match pad.try_recv() {
             Ok(state) => {
+                stream.set_controller(state)?; // before the printing, which can be slow
                 let pressed = state.buttons & !buttons;
                 buttons = state.buttons;
                 for (bit, name) in feedback::NAMES.iter().enumerate() {
@@ -187,7 +188,6 @@ fn network_loop(
                         println!("  pressed {name}");
                     }
                 }
-                stream.set_controller(state)?;
                 continue;
             }
             Err(mpsc::TryRecvError::Disconnected) => break Err("lost the DualSense".into()),
@@ -200,7 +200,7 @@ fn network_loop(
         if stats.need_keyframe.swap(false, Ordering::Relaxed) {
             stream.request_keyframe()?;
         }
-        // Short wait so controller input goes out within a couple of milliseconds.
+        // Controller input doesn't wait this out: the DualSense thread ends the wait (Takion::waker).
         if let Some((msg_type, raw)) = stream.next_message(Duration::from_millis(2))? {
             if msg_type == stream::MSG_DISCONNECT {
                 break Err(format!("PS5 ended the stream: {}", stream::disconnect_reason(&raw)).into());
@@ -291,10 +291,13 @@ fn game_thread() -> Receiver<Game> {
     rx
 }
 
-/// Reads the DualSense on its own thread and passes on each changed state; also
-/// writes the PS5's rumble and trigger commands to it. Ends with the session
-/// (when `commands` closes), switching every effect off.
-fn controller_thread(commands: Receiver<dualsense::Output>) -> Result<Receiver<ControllerState>, Box<dyn Error>> {
+/// Reads the DualSense on its own thread and passes on each changed state, waking
+/// the network thread with `waker`; also writes the PS5's rumble and trigger
+/// commands to it. Ends with the session (when `commands` closes), switching every effect off.
+fn controller_thread(
+    commands: Receiver<dualsense::Output>,
+    waker: UdpSocket,
+) -> Result<Receiver<ControllerState>, Box<dyn Error>> {
     let device = dualsense::open()?;
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
@@ -344,6 +347,7 @@ fn controller_thread(commands: Receiver<dualsense::Output>) -> Result<Receiver<C
                 last = Some(state);
                 // The network side has gone; keep running until `commands` closes.
                 let _ = tx.send(state);
+                let _ = waker.send(&[0]);
             }
         }
     });
