@@ -42,10 +42,11 @@ const RTT_MS: u32 = 1;
 const CONGESTION_INTERVAL: Duration = Duration::from_millis(200);
 
 /// chiaki-ng lib/src/launchspec.c with the PS5 extras, for 1080p60 (H.264 or H.265) at
-/// 60 Mbit/s (chiaki-ng's slider allows 2-100). At chiaki's default of 15 the
+/// 100 Mbit/s (chiaki-ng's slider allows 2-100). At chiaki's default of 15 the
 /// PS5 sent only ~3 Mbit/s on a still menu and it looked blocky; at 40 it sent ~6,
-/// and ~22 in motion, still blocky in fast motion. 60 needs a loss-free link.
-const LAUNCH_SPEC: &str = r#"{"sessionId":"sessionId4321","streamResolutions":[{"resolution":{"width":1920,"height":1080},"maxFps":60,"score":10}],"network":{"bwKbpsSent":60000,"bwLoss":0.001000,"mtu":@MTU@,"rtt":@RTT@,"ports":[53,2053]},"slotId":1,"appSpecification":{"minFps":30,"minBandwidth":0,"extTitleId":"ps3","version":1,"timeLimit":1,"startTimeout":100,"afkTimeout":100,"afkTimeoutDisconnect":100},"konan":{"ps3AccessToken":"accessToken","ps3RefreshToken":"refreshToken"},"requestGameSpecification":{"model":"bravia_tv","platform":"android","audioChannels":"5.1","language":"sp","acceptButton":"X","connectedControllers":["xinput","ds3","ds4"],"yuvCoefficient":"bt601","videoEncoderProfile":"hw4.1","audioEncoderProfile":"audio1","adaptiveStreamMode": "resize"},"userProfile":{"onlineId":"psnId","npId":"npId","region":"US","languagesUsed":["en","jp"]},"videoCodec":"@CODEC@","dynamicRange":"SDR","handshakeKey":"@KEY@"}"#;
+/// and ~22 in motion; at 60, 28-39 in motion and water still smeared. Needs a
+/// loss-free (wired) link; reported loss makes the PS5 back off.
+const LAUNCH_SPEC: &str = r#"{"sessionId":"sessionId4321","streamResolutions":[{"resolution":{"width":1920,"height":1080},"maxFps":60,"score":10}],"network":{"bwKbpsSent":100000,"bwLoss":0.001000,"mtu":@MTU@,"rtt":@RTT@,"ports":[53,2053]},"slotId":1,"appSpecification":{"minFps":30,"minBandwidth":0,"extTitleId":"ps3","version":1,"timeLimit":1,"startTimeout":100,"afkTimeout":100,"afkTimeoutDisconnect":100},"konan":{"ps3AccessToken":"accessToken","ps3RefreshToken":"refreshToken"},"requestGameSpecification":{"model":"bravia_tv","platform":"android","audioChannels":"5.1","language":"sp","acceptButton":"X","connectedControllers":["xinput","ds3","ds4"],"yuvCoefficient":"bt601","videoEncoderProfile":"hw4.1","audioEncoderProfile":"audio1","adaptiveStreamMode": "resize"},"userProfile":{"onlineId":"psnId","npId":"npId","region":"US","languagesUsed":["en","jp"]},"videoCodec":"@CODEC@","dynamicRange":"SDR","handshakeKey":"@KEY@"}"#;
 
 pub struct Stream {
     takion: Takion,
