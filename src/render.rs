@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-use windows::core::{Error, Interface, Result};
+use windows::core::{Error, GUID, Interface, Result};
 
 /// Show each frame the moment it's drawn instead of at the next refresh: less
 /// delay (up to one refresh), but tear lines unless the monitor has G-Sync or
@@ -221,6 +221,13 @@ impl Renderer {
                 Anonymous: D3D11_VIDEO_COLOR_0 { RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 } },
             };
             vc.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            // NVIDIA RTX Video Super Resolution for the upscale (the stream is 1080p at
+            // most), if it's on in the NVIDIA app; other GPUs ignore the request. The
+            // GUID and settings (version 1, method 2 = super resolution, enable) are
+            // NVIDIA's, as Chromium sends them.
+            const NVIDIA_PPE: GUID = GUID::from_u128(0xd43ce1b3_1f4b_48ac_baee_c3c25375e6f7);
+            let super_resolution: [u32; 3] = [1, 2, 1];
+            let _ = vc.VideoProcessorSetStreamExtension(&processor, 0, &NVIDIA_PPE, 12, super_resolution.as_ptr().cast());
             Ok(Processor { enumerator, processor, sizes: (input, output) })
         }
     }

@@ -7,19 +7,19 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 ## Phases
 1-6. Discovery, pairing, session, DualSense input, video, audio. **Done, verified.**
 7. Wake from rest mode (`connect` does it). **Code done; not yet tested in rest mode.**
-8. Picture quality and latency. **Done, verified:** 1080p60, 60 Mbit/s target, H.265 if Windows
+8. Picture quality and latency. **Done, verified:** 1080p60, 100 Mbit/s target, H.265 if Windows
    has a working HEVC decoder (else H.264), delay capped, all on the GPU. Developer confirmed.
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. **Code done (0x31 input, CRC-32 output); not yet tried over Bluetooth.**
-11. Haptics, rumble, triggers, lights. **Haptics verified: the developer felt them** (on
-    the DualSense's actuators via its sound device, channels 3-4; else as rumble).
-    Triggers unverified: 2 min of play sent 1 trigger command. Light bar + player LEDs
-    from pad info (type 9; PS5 says player 0 = centre LED). **Developer confirmed.**
-12. Window title and icon follow the game being played: the account's PSN presence, every
-    10 s, after `psn-login` (PS5 discovery doesn't report it). **Developer confirmed title + icon.**
+11. Haptics on the DualSense's actuators (its sound device, channels 3-4; else rumble): **the developer
+    felt them.** Triggers unverified (1 command in 2 min of play). Light bar + player LEDs from pad
+    info (type 9; player 0 = centre LED). **Developer confirmed.**
+12. Title and icon follow the game (PSN presence every 10 s, after `psn-login`). **Developer confirmed.**
 13. Desktop shortcut "PS5 Remote" (no console; errors in a message box), F11 full screen. **Verified.**
 14. Input lag: input wakes the network thread (waited 7 ms avg, 18 max); T toggles tearing. **Tested; feel unconfirmed.**
 15. Stats corner (S): fps, Mbps, ping (the PS5's ack of our heartbeat). **Verified on screen; +0.1 ms draw.**
+16. Quality: asks for 100 Mbit/s (PS5 still sent 32-36 in motion) and NVIDIA RTX Video Super Resolution
+    for the upscale (driver accepts it; works once on in the NVIDIA app). **Look unconfirmed.**
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
