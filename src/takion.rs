@@ -57,6 +57,12 @@ pub struct Takion {
     wake: UdpSocket,
     /// A wake-up arrived and nobody has taken it yet; see take_woken().
     woken: bool,
+    /// Everything received, headers included.
+    pub bytes_received: u64,
+    /// Our newest data chunk (TSN, when sent), until the PS5 acks it.
+    rtt_probe: Option<(u32, Instant)>,
+    /// How long the PS5 took to ack our latest acked data chunk: the network round trip.
+    pub rtt: Option<Duration>,
 }
 
 /// Room for keyframe bursts. At 40 Mbit/s, Windows' 64 KB default (chiaki sets
@@ -187,6 +193,9 @@ impl Takion {
             longest_away: Duration::ZERO,
             wake,
             woken: false,
+            bytes_received: 0,
+            rtt_probe: None,
+            rtt: None,
         })
     }
 
@@ -288,6 +297,7 @@ impl Takion {
         let head = if first { 9 } else { 8 };
         let mut p = self.header(key_pos, CHUNK_DATA, flags, head + data.len());
         p.extend(self.seq_local.to_be_bytes());
+        self.rtt_probe = Some((self.seq_local, Instant::now()));
         self.seq_local = self.seq_local.wrapping_add(1);
         p.extend(channel.to_be_bytes());
         p.extend([0, 0]);
@@ -365,6 +375,7 @@ impl Takion {
             }
         };
         self.last_recv_return = Some(Instant::now());
+        self.bytes_received += n as u64;
         let packet = &mut buf[..n];
         if packet.is_empty() {
             return Ok(Some(Packet::Other));
@@ -402,10 +413,17 @@ impl Takion {
         match packet_type {
             TYPE_VIDEO | TYPE_AUDIO => Ok(Some(Packet::Av(packet.to_vec(), key_pos))),
             TYPE_CONTROL => {
-                let Some((CHUNK_DATA, _, payload)) = self.parse_control(packet) else {
+                let Some((chunk, _, payload)) = self.parse_control(packet) else {
                     return Ok(Some(Packet::Other));
                 };
-                if payload.len() < 9 {
+                // A DATA_ACK starts with the newest TSN the PS5 has.
+                if chunk == CHUNK_DATA_ACK && payload.len() >= 4 {
+                    if let Some((_, sent)) = self.rtt_probe.filter(|&(tsn, _)| tsn == be32(payload)) {
+                        self.rtt = Some(sent.elapsed());
+                        self.rtt_probe = None;
+                    }
+                }
+                if chunk != CHUNK_DATA || payload.len() < 9 {
                     return Ok(Some(Packet::Other));
                 }
                 // ponytail: acks each chunk as it arrives and hands it on unordered;
@@ -458,6 +476,23 @@ mod tests {
         assert!(t.recv(Duration::from_millis(100)).unwrap().is_none());
         assert!(start.elapsed() >= Duration::from_millis(80), "took {:?}", start.elapsed());
         assert!(!t.take_woken());
+    }
+
+    #[test]
+    fn times_the_round_trip_of_a_data_chunk() {
+        let (mut t, ps5) = takion_and_ps5();
+        t.send_data(true, 1, 1, b"heartbeat").unwrap();
+        let mut sent = [0u8; 64];
+        ps5.recv(&mut sent).unwrap();
+        let tsn = be32(&sent[1 + HEADER..]);
+        // The PS5's DATA_ACK: our tag, MAC and key position, chunk header, then the TSN.
+        let ack = |tsn: u32| [&[TYPE_CONTROL][..], &[0; 12], &[CHUNK_DATA_ACK, 0, 0, 0x10], &tsn.to_be_bytes(), &[0; 8]].concat();
+        ps5.send(&ack(tsn.wrapping_add(7))).unwrap();
+        t.recv(Duration::from_secs(1)).unwrap();
+        assert!(t.rtt.is_none(), "an ack for another chunk isn't a round trip");
+        ps5.send(&ack(tsn)).unwrap();
+        t.recv(Duration::from_secs(1)).unwrap();
+        assert!(t.rtt.is_some_and(|rtt| rtt < Duration::from_secs(1)));
     }
 
     // Sessions froze after 15-30 minutes of play: the PS5's key position passed

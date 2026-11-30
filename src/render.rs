@@ -4,6 +4,7 @@
 //! (at the next refresh, or at once with TEARING).
 
 use crate::mfdecode::Frame;
+use crate::overlay::{self, Overlay};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, RECT};
@@ -82,6 +83,7 @@ pub struct Renderer {
     processor: Option<Processor>,
     /// The back buffer as a video processor target; remade after a resize.
     target: Option<ID3D11VideoProcessorOutputView>,
+    overlay: Overlay,
 }
 
 impl Renderer {
@@ -120,18 +122,21 @@ impl Renderer {
                 size,
                 processor: None,
                 target: None,
+                overlay: Overlay::new()?,
             })
         }
     }
 
-    /// Converts, scales (with black bars) and presents one decoded frame.
-    pub fn draw(&mut self, frame: &Frame) -> Result<()> {
+    /// Converts, scales (with black bars) and presents one decoded frame, with
+    /// `stats` in the corner unless they are switched off or empty.
+    pub fn draw(&mut self, frame: &Frame, stats: &str) -> Result<()> {
         // SAFETY: D3D11 video calls on our device; the input view is released
         // right after the Blt that uses it.
         unsafe {
             let size = client_size(self.hwnd);
             if size != self.size {
                 self.target = None; // no references to the old back buffer may remain
+                self.overlay.release();
                 self.swap_chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, self.swap_flags)?;
                 self.size = size;
             }
@@ -175,6 +180,13 @@ impl Renderer {
             let blt = vc.VideoProcessorBlt(&p.processor, self.target.as_ref(), 0, &streams);
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             blt?;
+            if !stats.is_empty() && overlay::SHOWN.load(Ordering::Relaxed) {
+                // The picture matters more than the stats: a failure only turns them off.
+                if let Err(e) = self.overlay.draw(&self.swap_chain, size, stats) {
+                    overlay::SHOWN.store(false, Ordering::Relaxed);
+                    eprintln!("Stats overlay off: {e}");
+                }
+            }
             // Present at once; with the flip model the newest frame shows at the next
             // refresh, or straight away with tearing.
             let tear = self.swap_flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING && TEARING.load(Ordering::Relaxed);

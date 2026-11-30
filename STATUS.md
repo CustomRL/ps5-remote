@@ -18,8 +18,8 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 12. Window title and icon follow the game being played: the account's PSN presence, every
     10 s, after `psn-login` (PS5 discovery doesn't report it). **Developer confirmed title + icon.**
 13. Desktop shortcut "PS5 Remote" (no console; errors in a message box), F11 full screen. **Verified.**
-14. Input lag: new input wakes the network thread (it waited for the next packet or a 15.6 ms
-    timer tick: 7 ms avg, 18 max); T toggles tearing. **Tests + live run; feel unconfirmed.**
+14. Input lag: input wakes the network thread (waited 7 ms avg, 18 max); T toggles tearing. **Tested; feel unconfirmed.**
+15. Stats corner (S): fps, Mbps, ping (the PS5's ack of our heartbeat). **Verified on screen; +0.1 ms draw.**
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -27,12 +27,12 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 - `ecdh.rs`, `gkcrypt.rs`, `protobuf.rs`: stream crypto and wire format.
 - `dualsense.rs` USB HID input and output reports; `feedback.rs` input packets; `haptics.rs` haptics.
 - `video.rs` AV header, frame assembly, codec; `fec.rs` Reed-Solomon.
-- `mfdecode.rs` GPU decoding; `render.rs` GPU colour/scaling/present; `window.rs` the Win32 window.
+- `mfdecode.rs` GPU decoding; `render.rs` GPU colour/scaling/present; `overlay.rs` stats corner; `window.rs` the Win32 window.
 - `bin/ps5-remote-app.rs` the desktop launcher: runs `connect` with no console window.
 - `psn.rs` PSN sign-in and presence via curl.exe (refresh token in `psn.txt`, secret); `audio.rs` Opus to cpal; `play.rs` the session runner (window, title, network, DualSense, video threads).
 
 ## Verified (2026-11-21, real PS5 unless noted)
-- 42 unit tests (+2 ignored: `decoders_start` needs the GPU, `follows_what_is_playing` a PSN sign-in).
+- 44 unit tests (+2 ignored: `decoders_start` needs the GPU, `follows_what_is_playing` a PSN sign-in).
 - H.265 1080p all on the GPU: ~30 Mbit/s, ~0.8 ms CPU per frame, 0 lost, 0 errors, 0 skipped, 0 behind.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
 
@@ -54,6 +54,6 @@ cargo test                             # unit tests
 cargo run                              # search the LAN for a PS5
 cargo run -- pair <PIN> <ACCOUNT_ID>   # pair (Link Device screen open on the PS5)
 cargo run --release -- psn-login       # PSN sign-in for the game name/icon (NPSSO on the clipboard)
-cargo run --release -- connect [SECS]  # play until the window closes (wakes the PS5); F11 full screen, T tearing
+cargo run --release -- connect [SECS]  # play until the window closes (wakes the PS5); F11 full screen, T tearing, S stats
 cargo build --release                  # also updates what the desktop shortcut runs (target\release)
 ```

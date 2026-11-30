@@ -11,6 +11,7 @@ use crate::dualsense;
 use crate::feedback::{self, ControllerState};
 use crate::haptics::{self, Haptics};
 use crate::mfdecode::{self, MfDecoder};
+use crate::overlay;
 use crate::render::{self, Renderer};
 use crate::rpcrypt::RpCrypt;
 use crate::session::{self, Ctrl};
@@ -39,6 +40,10 @@ struct VideoStats {
     drawn: AtomicU64,
     /// Frames skipped to catch up after falling behind.
     skipped: AtomicU64,
+    /// For the stats overlay, set by the network loop each second: what the PS5
+    /// sent, and the network round trip in microseconds (0: none yet).
+    bits_per_sec: AtomicU64,
+    rtt_us: AtomicU64,
 }
 
 pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
@@ -131,7 +136,7 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
     stream.pad_out = Some(pad_out);
     let pad = controller_thread(pad_commands, stream.waker()?)?;
     println!("Step 4: DualSense found. Close the window or press Ctrl+C to end the session.");
-    println!("Full screen: F11, Alt+Enter or double-click (Esc leaves). T: tearing on/off (less delay).");
+    println!("Full screen: F11, Alt+Enter or double-click (Esc leaves). T: tearing on/off (less delay). S: stats on/off.");
 
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
@@ -168,7 +173,7 @@ fn network_loop(
 ) -> Result<(), Box<dyn Error>> {
     let start = Instant::now();
     let (mut last_heartbeat, mut last_report) = (Instant::now(), Instant::now());
-    let mut buttons = 0;
+    let (mut buttons, mut last_bytes) = (0, 0);
     let result = loop {
         if stop.load(Ordering::Relaxed) {
             break Ok(());
@@ -194,7 +199,12 @@ fn network_loop(
             Err(mpsc::TryRecvError::Empty) => {}
         }
         if last_heartbeat.elapsed() >= Duration::from_secs(1) {
-            stream.heartbeat()?;
+            let (bytes, rtt) = stream.link_stats();
+            let bits = (bytes - last_bytes) as f64 * 8.0 / last_heartbeat.elapsed().as_secs_f64();
+            stats.bits_per_sec.store(bits as u64, Ordering::Relaxed);
+            stats.rtt_us.store(rtt.map_or(0, |rtt| rtt.as_micros().max(1) as u64), Ordering::Relaxed);
+            last_bytes = bytes;
+            stream.heartbeat()?; // the PS5's ack of it times the next round trip
             last_heartbeat = Instant::now();
         }
         if stats.need_keyframe.swap(false, Ordering::Relaxed) {
@@ -377,7 +387,18 @@ fn decode_and_draw(codec: Codec, window: HWND, frames: &Receiver<Vec<u8>>, stats
     let mut waiting_for_keyframe = false;
     // The first frame carries the stream header (SPS/PPS), so it is never skipped.
     let mut fed_any = false;
+    // The overlay's line, remade each second from the frames drawn meanwhile.
+    let (mut overlay, mut drawn, mut since) = (String::new(), 0u32, Instant::now());
     while let Ok(first) = frames.recv() {
+        if since.elapsed() >= Duration::from_secs(1) {
+            overlay = overlay::stats_text(
+                drawn as f64 / since.elapsed().as_secs_f64(),
+                stats.bits_per_sec.load(Ordering::Relaxed),
+                stats.rtt_us.load(Ordering::Relaxed),
+                render::TEARING.load(Ordering::Relaxed),
+            );
+            (drawn, since) = (0, Instant::now());
+        }
         let mut queue: Vec<Vec<u8>> = std::iter::once(first).chain(frames.try_iter()).collect();
         if fed_any && queue.len() > MAX_FRAMES_BEHIND {
             let newest_key = queue.iter().rposition(|f| codec.is_keyframe(f));
@@ -413,9 +434,10 @@ fn decode_and_draw(codec: Codec, window: HWND, frames: &Receiver<Vec<u8>>, stats
                     println!("Video: {}x{}.", picture.visible.0, picture.visible.1);
                 }
                 let started = Instant::now();
-                renderer.draw(&picture)?;
+                renderer.draw(&picture, &overlay)?;
                 stats.draw_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                 stats.drawn.fetch_add(1, Ordering::Relaxed);
+                drawn += 1;
             }
         }
     }

@@ -9,6 +9,7 @@ mod gkcrypt;
 mod haptics;
 mod http;
 mod mfdecode;
+mod overlay;
 mod play;
 mod protobuf;
 mod psn;

@@ -222,6 +222,11 @@ impl Stream {
     }
 
     /// Sends whatever input packets a new controller state calls for.
+    /// (Bytes received so far, the newest network round trip.)
+    pub fn link_stats(&self) -> (u64, Option<Duration>) {
+        (self.takion.bytes_received, self.takion.rtt)
+    }
+
     /// See Takion::waker.
     pub fn waker(&self) -> std::io::Result<std::net::UdpSocket> {
         self.takion.waker()
