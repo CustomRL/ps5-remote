@@ -1,10 +1,11 @@
 //! Draws decoded video on the GPU. Direct3D 11's video processor converts NV12
 //! to RGB and scales in hardware (on the CPU that took ~4.4 ms per 1080p frame,
 //! plus a copy back from the GPU), then a flip-model swap chain presents it
-//! without waiting for vsync.
+//! (at the next refresh, or at once with TEARING).
 
 use crate::mfdecode::Frame;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{E_FAIL, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -12,6 +13,11 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Error, Interface, Result};
+
+/// Show each frame the moment it's drawn instead of at the next refresh: less
+/// delay (up to one refresh), but tear lines unless the monitor has G-Sync or
+/// FreeSync. Only takes effect in full screen. T in the window switches it.
+pub static TEARING: AtomicBool = AtomicBool::new(false);
 
 /// One Direct3D 11 device for decoding and drawing, so frames never leave the GPU.
 pub fn create_device() -> Result<ID3D11Device> {
@@ -70,6 +76,8 @@ pub struct Renderer {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext1,
     swap_chain: IDXGISwapChain1,
+    /// ALLOW_TEARING when the system supports it, else empty.
+    swap_flags: DXGI_SWAP_CHAIN_FLAG,
     size: (u32, u32),
     processor: Option<Processor>,
     /// The back buffer as a video processor target; remade after a resize.
@@ -82,6 +90,11 @@ impl Renderer {
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let size = client_size(hwnd);
+            let mut tearing = 0i32; // a BOOL
+            let can_tear = factory.cast::<IDXGIFactory5>().is_ok_and(|f| {
+                f.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, (&mut tearing as *mut i32).cast(), 4).is_ok()
+            }) && tearing != 0;
+            let swap_flags = if can_tear { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size.0,
                 Height: size.1,
@@ -92,6 +105,7 @@ impl Renderer {
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                Flags: swap_flags.0 as u32,
                 ..Default::default()
             };
             let swap_chain = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None)?;
@@ -102,6 +116,7 @@ impl Renderer {
                 video_device: device.cast()?,
                 video_context: device.GetImmediateContext()?.cast()?,
                 swap_chain,
+                swap_flags,
                 size,
                 processor: None,
                 target: None,
@@ -117,7 +132,7 @@ impl Renderer {
             let size = client_size(self.hwnd);
             if size != self.size {
                 self.target = None; // no references to the old back buffer may remain
-                self.swap_chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+                self.swap_chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, self.swap_flags)?;
                 self.size = size;
             }
             if !matches!(&self.processor, Some(p) if p.sizes == (frame.coded, size)) {
@@ -160,8 +175,10 @@ impl Renderer {
             let blt = vc.VideoProcessorBlt(&p.processor, self.target.as_ref(), 0, &streams);
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             blt?;
-            // Present at once; with the flip model the newest frame shows at the next refresh.
-            self.swap_chain.Present(0, DXGI_PRESENT(0)).ok()
+            // Present at once; with the flip model the newest frame shows at the next
+            // refresh, or straight away with tearing.
+            let tear = self.swap_flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING && TEARING.load(Ordering::Relaxed);
+            self.swap_chain.Present(0, if tear { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }).ok()
         }
     }
 

@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_F11, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_ESCAPE, VK_F11, VK_RETURN, VK_T};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CS_DBLCLKS, CW_USEDEFAULT, CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyWindow, DispatchMessageW, GWL_STYLE, GetWindowLongW, GetWindowPlacement, HICON, HTCLIENT, HWND_TOP,
@@ -35,6 +35,14 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         // The GPU paints every pixel; skipping the erase avoids flicker.
         WM_ERASEBKGND => LRESULT(1),
+        // Bit 30 set means auto-repeat from holding the key.
+        WM_KEYDOWN if VIRTUAL_KEY(wparam.0 as u16) == VK_T => {
+            if lparam.0 >> 30 & 1 == 0 {
+                let on = !crate::render::TEARING.fetch_xor(true, Ordering::Relaxed);
+                println!("Tearing: {} (T switches; in full screen only).", if on { "on" } else { "off" });
+            }
+            LRESULT(0)
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let key = VIRTUAL_KEY(wparam.0 as u16);
             let full_screen = WINDOWED.lock().unwrap().is_some();

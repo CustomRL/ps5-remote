@@ -131,7 +131,7 @@ pub fn run(ps5: IpAddr, max_secs: u64) -> Result<(), Box<dyn Error>> {
     stream.pad_out = Some(pad_out);
     let pad = controller_thread(pad_commands, stream.waker()?)?;
     println!("Step 4: DualSense found. Close the window or press Ctrl+C to end the session.");
-    println!("Full screen: F11, Alt+Enter or double-click (Esc leaves).");
+    println!("Full screen: F11, Alt+Enter or double-click (Esc leaves). T: tearing on/off (less delay).");
 
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();

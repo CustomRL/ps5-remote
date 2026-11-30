@@ -7,9 +7,8 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 ## Phases
 1-6. Discovery, pairing, session, DualSense input, video, audio. **Done, verified.**
 7. Wake from rest mode (`connect` does it). **Code done; not yet tested in rest mode.**
-8. Picture quality and latency. **Done, verified:** 1080p60, 60 Mbit/s target,
-   H.265 when Windows has a working HEVC decoder (else H.264), delay capped.
-   All on the GPU (Media Foundation, D3D11 video processor, flip swap chain). Developer confirmed.
+8. Picture quality and latency. **Done, verified:** 1080p60, 60 Mbit/s target, H.265 if Windows
+   has a working HEVC decoder (else H.264), delay capped, all on the GPU. Developer confirmed.
 9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
 10. DualSense over Bluetooth. **Code done (0x31 input, CRC-32 output); not yet tried over Bluetooth.**
 11. Haptics, rumble, triggers, lights. **Haptics verified: the developer felt them** (on
@@ -18,8 +17,9 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
     from pad info (type 9; PS5 says player 0 = centre LED). **Developer confirmed.**
 12. Window title and icon follow the game being played: the account's PSN presence, every
     10 s, after `psn-login` (PS5 discovery doesn't report it). **Developer confirmed title + icon.**
-13. Desktop shortcut "PS5 Remote" (launcher, no console, errors in a message box) and
-    F11 full screen. **Verified: launched via the shortcut, closed cleanly.**
+13. Desktop shortcut "PS5 Remote" (no console; errors in a message box), F11 full screen. **Verified.**
+14. Input lag: new input wakes the network thread (it waited for the next packet or a 15.6 ms
+    timer tick: 7 ms avg, 18 max); T toggles tearing. **Tests + live run; feel unconfirmed.**
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -32,7 +32,7 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 - `psn.rs` PSN sign-in and presence via curl.exe (refresh token in `psn.txt`, secret); `audio.rs` Opus to cpal; `play.rs` the session runner (window, title, network, DualSense, video threads).
 
 ## Verified (2026-11-21, real PS5 unless noted)
-- 41 unit tests (+2 ignored: `decoders_start` needs the GPU, `follows_what_is_playing` a PSN sign-in).
+- 42 unit tests (+2 ignored: `decoders_start` needs the GPU, `follows_what_is_playing` a PSN sign-in).
 - H.265 1080p all on the GPU: ~30 Mbit/s, ~0.8 ms CPU per frame, 0 lost, 0 errors, 0 skipped, 0 behind.
 - DualSense over USB with Steam running; audio 48 kHz stereo. The developer saw, heard and played.
 
@@ -46,7 +46,7 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 - k256 0.14's default features crash rustc 1.99; chiaki-ng's `psn-account-id.py` needs `$env:PYTHONUTF8 = "1"`.
 
 ## Next
-- Play past 30 min to confirm the freeze fix. Untested by choice: rest wake (7), triggers (11), Bluetooth (10).
+- Play past 30 min (freeze fix); judge input lag and T. Untested by choice: rest wake (7), triggers (11), Bluetooth (10).
 
 ## Commands
 ```
@@ -54,6 +54,6 @@ cargo test                             # unit tests
 cargo run                              # search the LAN for a PS5
 cargo run -- pair <PIN> <ACCOUNT_ID>   # pair (Link Device screen open on the PS5)
 cargo run --release -- psn-login       # PSN sign-in for the game name/icon (NPSSO on the clipboard)
-cargo run --release -- connect [SECS]  # play until the window closes (wakes the PS5); F11 = full screen
+cargo run --release -- connect [SECS]  # play until the window closes (wakes the PS5); F11 full screen, T tearing
 cargo build --release                  # also updates what the desktop shortcut runs (target\release)
 ```
