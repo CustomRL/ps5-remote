@@ -17,6 +17,7 @@ mod regist;
 mod render;
 mod rpcrypt;
 mod session;
+mod setup;
 mod stream;
 mod takion;
 mod video;
@@ -35,7 +36,8 @@ const USAGE: &str = "usage:
   ps5-remote connect [SECONDS]        play: video window plus DualSense input, until the window
                                       closes, Ctrl+C, or SECONDS (at most 600) if given
   ps5-remote psn-login                sign in to PSN for game icons, with the NPSSO on the clipboard
-                                      (from https://ca.account.sony.com/api/v1/ssocookie)";
+                                      (from https://ca.account.sony.com/api/v1/ssocookie)
+  ps5-remote setup                    guided first-run setup: PSN sign-in, then pairing (PIN only)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
             None => Err("PIN must be the 8 digits shown on the PS5's Link Device screen".into()),
         },
         ["psn-login"] => psn::login(),
+        ["setup"] => setup::run(),
         ["connect"] => awake_ps5().and_then(|ps5| play::run(ps5, u64::MAX)),
         ["connect", secs] => match secs.parse() {
             Ok(secs) if secs <= 600 => awake_ps5().and_then(|ps5| play::run(ps5, secs)),
