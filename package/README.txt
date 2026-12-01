@@ -25,6 +25,9 @@ First launch
    browser (the app uses this to find your account ID, and later to show the
    name and icon of the game you're playing), then typing the number shown in
    the PS5's Settings > System > Remote Play > Link Device.
+4. When Windows Firewall asks about ps5-remote, click "Allow": the app can't
+   find the PS5 without it. (If you clicked Cancel, run setup again and allow it,
+   or allow ps5-remote in Windows Security > Firewall > Allow an app.)
 After that, "PS5 Remote.exe" starts playing straight away.
 
 While playing

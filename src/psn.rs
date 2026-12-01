@@ -97,7 +97,7 @@ pub fn login() -> Result<(), Box<dyn Error>> {
     let clipboard = Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard"]).output()?;
     let npsso = parse_npsso(&String::from_utf8_lossy(&clipboard.stdout)).ok_or(
         "The clipboard has no NPSSO. Sign in at https://www.playstation.com, open \
-         https://ca.account.sony.com/api/v1/ssocookie, copy the whole page, then run this again.",
+         https://ca.account.sony.com/api/v1/ssocookie and copy the whole page.",
     )?;
     // PSNAWP derives this correlation ID from the MAC address; a random one keeps that private.
     let mut b = [0u8; 16];
