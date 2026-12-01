@@ -8,6 +8,9 @@ $root = Split-Path $PSScriptRoot
 Set-Location $root
 if (git status --porcelain) { throw 'Commit first: the source in the zip must match the build.' }
 
+# Crates downloaded under the project, not the user profile: C code (Opus) keeps
+# its source paths in the binary, and remap-path-prefix only reaches Rust code.
+$env:CARGO_HOME = "$root\target\package\cargo-home"
 # One flag per entry (separated by 0x1f), so paths with spaces survive.
 $env:CARGO_ENCODED_RUSTFLAGS = @(
     '-Ctarget-feature=+crt-static',
