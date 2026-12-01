@@ -146,6 +146,17 @@ impl Psn {
         Ok(Some(Psn { access_token }))
     }
 
+    /// This account's ID as pairing needs it (what chiaki-ng's psn-account-id.py
+    /// prints), so nobody has to find it themselves. Secret: never print it.
+    pub fn account_id(&self) -> Result<String, Box<dyn Error>> {
+        let json = curl(&format!(
+            "url = \"https://dms.api.playstation.com/api/v1/devices/accounts/me\"\n\
+             header = \"Authorization: Bearer {}\"\n",
+            self.access_token
+        ))?;
+        Ok(pairing_account_id(&serde_json::from_slice(&json)?).ok_or("PSN sent no account ID")?)
+    }
+
     /// The game this account is playing now, from its PSN presence (what friends
     /// see). The PS5's own discovery replies don't say.
     pub fn now_playing(&self) -> Result<Option<Playing>, Box<dyn Error>> {
@@ -156,6 +167,16 @@ impl Psn {
         ))?;
         Ok(playing(&serde_json::from_slice(&json)?))
     }
+}
+
+/// PSN's decimal account ID as pairing sends it: 8 little-endian bytes in base64.
+fn pairing_account_id(me: &Value) -> Option<String> {
+    use base64::Engine;
+    let id: u64 = match &me["accountId"] {
+        Value::String(s) => s.parse().ok()?,
+        v => v.as_u64()?,
+    };
+    Some(base64::engine::general_purpose::STANDARD.encode(id.to_le_bytes()))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -210,6 +231,35 @@ mod tests {
         let expected = Playing { name: "Some Game".into(), icon_url: Some("https://image.api.playstation.com/x.png".into()) };
         assert_eq!(playing(&presence), Some(expected));
         assert_eq!(playing(&serde_json::json!({"basicPresence": {"availability": "availableToPlay"}})), None);
+    }
+
+    #[test]
+    fn encodes_the_account_id_for_pairing() {
+        assert_eq!(pairing_account_id(&serde_json::json!({"accountId": "1"})).unwrap(), "AQAAAAAAAAA=");
+        let id = serde_json::json!({"accountId": 0x0102030405060708u64.to_string()});
+        assert_eq!(pairing_account_id(&id).unwrap(), "CAcGBQQDAgE=");
+        assert_eq!(pairing_account_id(&serde_json::json!({})), None);
+    }
+
+    /// Needs `psn-login` first. Checks the ID without printing it: PSN's presence
+    /// for that ID must be the signed-in account's own.
+    #[test]
+    #[ignore]
+    fn finds_the_account_id() {
+        use base64::Engine;
+        let psn = Psn::sign_in().unwrap().expect("run psn-login first");
+        let id = psn.account_id().unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&id).unwrap();
+        let decimal = u64::from_le_bytes(bytes.try_into().unwrap());
+        let presence = |who: &str| {
+            let url = format!("https://m.np.playstation.com/api/userProfile/v1/internal/users/{who}/basicPresences?type=primary");
+            let json = curl(&format!("url = \"{url}\"\nheader = \"Authorization: Bearer {}\"\n", psn.access_token)).unwrap();
+            serde_json::from_slice::<Value>(&json).unwrap()["basicPresence"]["primaryPlatformInfo"].clone()
+        };
+        assert!(id.len() == 12 && id.ends_with('='));
+        let me = presence("me");
+        assert!(me.is_object(), "no presence to compare");
+        assert_eq!(presence(&decimal.to_string()), me, "the ID isn't this account's");
     }
 
     /// Needs `psn-login` first, and a game running.
