@@ -7,8 +7,8 @@ use crate::rpcrypt::RpCrypt;
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::time::{Duration, Instant};
 
 const PORT: u16 = 9295;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -17,7 +17,7 @@ const CLIENT_TYPE: &str = "dabfa2ec873de5839bee8d3f4c0239c4282c07c25c6077a2931af
 
 /// Pairs with the PS5 at `ps5` and returns the credentials it hands out.
 pub fn pair(ps5: IpAddr, pin: u32, account_id: &str) -> Result<HashMap<String, String>, Box<dyn Error>> {
-    announce(ps5)?;
+    let ps5 = announce(ps5, PORT)?;
     std::thread::sleep(Duration::from_millis(100)); // chiaki: the console doesn't accept the request immediately
 
     let mut ambassador = [0u8; 16];
@@ -60,26 +60,46 @@ pub fn pair(ps5: IpAddr, pin: u32, account_id: &str) -> Result<HashMap<String, S
 }
 
 /// UDP "SRC3" -> "RES3" handshake that tells the PS5 a pairing request is coming.
-fn announce(ps5: IpAddr) -> Result<(), Box<dyn Error>> {
+/// Sent to `ps5` and, like chiaki-ng's "find automatically", to the whole network:
+/// only a PS5 showing Link Device answers, so this also finds the right one when
+/// there are several (or one with two addresses). Returns the address that answered.
+fn announce(ps5: IpAddr, port: u16) -> Result<IpAddr, Box<dyn Error>> {
     let sock = UdpSocket::bind(if ps5.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
-    sock.connect((ps5, PORT))?;
-    sock.set_read_timeout(Some(TIMEOUT))?;
-    sock.send(b"SRC3\0")?;
+    sock.send_to(b"SRC3\0", (ps5, port))?;
+    if ps5.is_ipv4() {
+        sock.set_broadcast(true)?;
+        let _ = sock.send_to(b"SRC3\0", (Ipv4Addr::BROADCAST, port)); // best effort
+    }
+    let deadline = Instant::now() + TIMEOUT;
     let mut buf = [0u8; 256];
-    loop {
-        match sock.recv(&mut buf) {
-            Ok(n) if buf[..n].starts_with(b"RES3") => return Ok(()),
-            Ok(_) => continue,
-            // Windows reports the console's ICMP "port unreachable" as a reset.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
-                return Err("PS5 refused pairing. Keep the Link Device screen with the PIN open.".into());
-            }
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                return Err("PS5 did not answer the pairing request. Is the Link Device screen open?".into());
-            }
+    let mut refused = false;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) {
+        sock.set_read_timeout(Some(left))?;
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) if buf[..n].starts_with(b"RES3") => return Ok(from.ip()),
+            Ok(_) => {}
+            // Windows reports a console's ICMP "port unreachable" as a reset. Another
+            // PS5 may still answer, so keep listening.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => refused = true,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => break,
             Err(e) => return Err(e.into()),
         }
     }
+    if refused {
+        return Err("The PS5 refused pairing: keep its Link Device screen open with the number showing.".into());
+    }
+    // The address Windows sends from to reach the PS5: on another network than the
+    // PS5's, a VPN or virtual network adapter is diverting the traffic.
+    let from = UdpSocket::bind("0.0.0.0:0").and_then(|s| s.connect((ps5, port)).and(s.local_addr()));
+    let from = from.map_or("unknown".to_string(), |a| a.ip().to_string());
+    Err(format!(
+        "The PS5 at {ps5} didn't answer the pairing request (this PC sends to it from {from}). Check:\n\
+         - its Link Device screen is open with the number showing (it expires after a few minutes);\n\
+         - any VPN is off, and security software isn't blocking ps5-remote;\n\
+         - the PC and the PS5 are on the same network. College, hotel and guest networks often keep\n  \
+         devices from reaching each other; there, connect both to your own router or a phone hotspot."
+    )
+    .into())
 }
 
 /// Builds the request body: 0x1e0 bytes of filler carrying the obfuscated
@@ -132,5 +152,30 @@ mod tests {
         let mut inner = payload[0x1e0..].to_vec();
         crypt.decrypt(0, &mut inner);
         assert!(String::from_utf8(inner).unwrap().ends_with("Np-AccountId: AAAAAAAAAAA=\r\n"));
+    }
+
+    // A tester's pairing timed out although discovery had found a PS5. With two PS5s
+    // (or one on cable and Wi-Fi) the one showing Link Device can be at another address.
+    #[test]
+    fn pairs_with_whichever_ps5_answers() {
+        let found = UdpSocket::bind("127.0.0.1:0").unwrap(); // stays silent
+        found.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let port = found.local_addr().unwrap().port();
+        let other = UdpSocket::bind("127.0.0.2:0").unwrap();
+        let ps5 = std::thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            let (n, client) = found.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"SRC3\0");
+            other.send_to(b"RES3", client).unwrap();
+        });
+        assert_eq!(announce([127, 0, 0, 1].into(), port).unwrap(), IpAddr::from([127, 0, 0, 2]));
+        ps5.join().unwrap();
+    }
+
+    #[test]
+    fn explains_when_no_ps5_answers() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap(); // receives, never answers
+        let err = announce([127, 0, 0, 1].into(), silent.local_addr().unwrap().port()).unwrap_err().to_string();
+        assert!(err.contains("didn't answer") && err.contains("sends to it from 127.0.0.1"), "{err}");
     }
 }
