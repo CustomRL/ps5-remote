@@ -16,6 +16,8 @@ pub struct Credentials {
     pub regist_key: [u8; 16],
     /// RP-Key; chiaki calls it "morning".
     pub morning: [u8; 16],
+    /// PS5-Mac: the "host-id" in the paired PS5's discovery replies.
+    pub mac: Option<String>,
 }
 
 impl Credentials {
@@ -60,7 +62,7 @@ pub fn load() -> Result<Credentials, Box<dyn Error>> {
     let mut regist_key = [0u8; 16];
     regist_key[..key.len()].copy_from_slice(&key);
     let morning = hex(get("RP-Key")?)?.try_into().map_err(|_| "RP-Key must be 16 bytes. Pair again.")?;
-    Ok(Credentials { regist_key, morning })
+    Ok(Credentials { regist_key, morning, mac: fields.get("PS5-Mac").cloned() })
 }
 
 #[cfg(test)]
@@ -71,10 +73,10 @@ mod tests {
     fn wake_credential_reads_the_key_as_hex_text() {
         let mut regist_key = [0u8; 16];
         regist_key[..8].copy_from_slice(b"0a1b2c3d");
-        let c = Credentials { regist_key, morning: [0; 16] };
+        let c = Credentials { regist_key, morning: [0; 16], mac: None };
         assert_eq!(c.wake_credential(), Some(0x0a1b2c3d));
         regist_key[..8].copy_from_slice(b"0a1b2c3z");
-        assert_eq!(Credentials { regist_key, morning: [0; 16] }.wake_credential(), None);
+        assert_eq!(Credentials { regist_key, morning: [0; 16], mac: None }.wake_credential(), None);
     }
 }
 

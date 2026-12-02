@@ -5,12 +5,10 @@ Protocol details are ported from chiaki-ng (AGPL-3.0), so this project is
 AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 
 ## Phases
-1-6. Discovery, pairing, session, DualSense input, video, audio. **Done, verified.**
-7. Wake from rest mode (`connect` does it). **Code done; not yet tested in rest mode.**
+1-7. Discovery, pairing, session, DualSense input, video, audio, waking from rest (`connect`). **Done, verified.**
 8. Picture quality and latency. **Done, verified:** 1080p60, 100 Mbit/s target, H.265 if Windows
    has a working HEVC decoder (else H.264), delay capped, all on the GPU. Developer confirmed.
-9. Video FEC (Cauchy Reed-Solomon, as chiaki-ng). **Done; unit-verified, no live loss yet.**
-10. DualSense over Bluetooth. **Code done (0x31 input, CRC-32 output); not yet tried over Bluetooth.**
+9-10. Video FEC (Reed-Solomon; unit-verified, no live loss yet); DualSense over Bluetooth (code done, untried).
 11. Haptics on the DualSense's actuators (its sound device, channels 3-4; else rumble): **the developer
     felt them.** Triggers unverified (1 command in 2 min of play). Light bar + player LEDs from pad
     info (type 9; player 0 = centre LED). **Developer confirmed.**
@@ -21,6 +19,7 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 16. Quality: asks for 100 Mbit/s (PS5 still sent 32-36 in motion) and NVIDIA RTX Video Super Resolution
     for the upscale (driver accepts it; works once on in the NVIDIA app). **Look unconfirmed.**
 17. Shareable zip (`package\package.ps1`; nothing of this PC's in it); first launch runs `setup`. **Setup untested end to end.**
+    Shared networks: pairing also broadcasts SRC3 (the PS5 showing Link Device answers); connect picks the paired MAC.
 
 ## Files
 - `discovery.rs` LAN search, WAKEUP; `regist.rs` pairing; `credentials.rs` keys in `%APPDATA%\ps5-remote\ps5.txt` (secret).
@@ -45,7 +44,8 @@ AGPL-3.0-only too (LICENSE). Public: https://github.com/CustomRL/ps5-remote
 - Not built: CPU decoding (needs a D3D11 GPU), touchpad touches, microphone, HDR, mute LED; audio only on the default device's first 2 channels at 48 kHz.
 
 ## Next
-- Play past 30 min (freeze fix); judge input lag and T. Untested by choice: rest wake (7), triggers (11), Bluetooth (10).
+- Play past 30 min (freeze fix); judge input lag and T. Untested by choice: triggers (11), Bluetooth (10).
+- A tester on college internet: pairing timed out (isolated network or another student's PS5?). Not reproduced.
 
 ## Commands
 ```
